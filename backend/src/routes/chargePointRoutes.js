@@ -7,6 +7,7 @@ const { protect } = require('../middlewares/authMiddleware'); // <-- Make sure t
 router.use(protect); 
 
 router.get('/', chargePointController.getAllChargePoints);
+router.get('/:id', chargePointController.getChargePointById);
 router.post('/', chargePointController.createChargePoint);
 router.put('/:id', chargePointController.updateChargePoint);
 router.delete('/:id', chargePointController.deleteChargePoint);

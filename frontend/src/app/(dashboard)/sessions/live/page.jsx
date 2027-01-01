@@ -1,174 +1,171 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { Activity, BatteryCharging, Clock, MapPin, PoundSterling, RefreshCw, Zap } from 'lucide-react';
+
 import api from '@/lib/axios';
 import { useAuthStore } from '@/store/authStore';
-import BrandLoader from '@/components/BrandLoader';
+import { ocpiLabel } from '@/lib/ocpi';
 import {
-    Activity, Zap, MapPin, Clock, BatteryCharging,
-    RefreshCw, Layers, DollarSign
-} from 'lucide-react';
+    Badge, Button, Card, CardBody, EmptyState, LoadingBlock, PageHeader,
+    StatGrid, StatTile, useToast, toastApiError
+} from '@/components/ui';
+
+const elapsed = (startTime) => {
+    const ms = Date.now() - new Date(startTime).getTime();
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    const hours = Math.floor(ms / 3600000);
+    const minutes = Math.floor((ms % 3600000) / 60000);
+    return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+};
 
 export default function LiveSessionsPage() {
     const { user } = useAuthStore();
+    const toast = useToast();
+
     const [sessions, setSessions] = useState([]);
     const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+    // Re-renders the elapsed counters on a tick of their own, so they stay
+    // accurate between the 30s data refreshes instead of freezing.
+    const [, setTick] = useState(0);
 
-    const fetchLiveSessions = async () => {
-        setLoading(true);
+    const fetchSessions = useCallback(async () => {
         try {
             const response = await api.get('/sessions/live');
-            if (response.data.success) {
-                setSessions(response.data.data);
-            }
+            if (response.data?.success) setSessions(response.data.data);
         } catch (error) {
-            console.error("Failed to fetch live sessions", error);
+            toastApiError(toast, error, 'Could not load live sessions.');
         } finally {
             setLoading(false);
+            setRefreshing(false);
         }
-    };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     useEffect(() => {
-        if (user) fetchLiveSessions();
+        if (!user) return undefined;
+        fetchSessions();
+        const dataTimer = setInterval(() => fetchSessions(), 30000);
+        const clockTimer = setInterval(() => setTick((t) => t + 1), 60000);
+        return () => { clearInterval(dataTimer); clearInterval(clockTimer); };
+    }, [user, fetchSessions]);
 
-        // Auto-refresh every 30 seconds to simulate live telemetry
-        const interval = setInterval(() => {
-            if (user) fetchLiveSessions();
-        }, 30000);
+    const totalKwh = sessions.reduce((sum, s) => sum + (Number(s.kwhConsumed) || 0), 0);
 
-        return () => clearInterval(interval);
-    }, [user]);
+    return (
+        <>
+            <PageHeader
+                title="Live sessions"
+                description="Charging happening on your network right now."
+                icon={Activity}
+                breadcrumbs={[{ label: 'Operations' }, { label: 'Live sessions' }]}
+                meta={<Badge tone="success" dot>Live · refreshes every 30s</Badge>}
+                actions={
+                    <Button variant="primary" icon={RefreshCw} loading={refreshing} onClick={() => { setRefreshing(true); fetchSessions(); }}>
+                        Refresh
+                    </Button>
+                }
+            />
 
-    // Helper to calculate elapsed time
-    const getDuration = (startTime) => {
-        const start = new Date(startTime);
-        const now = new Date();
-        const diffMs = now - start;
+            {loading && sessions.length === 0 ? (
+                <LoadingBlock label="Looking for active sessions" />
+            ) : sessions.length === 0 ? (
+                <Card>
+                    <EmptyState
+                        icon={BatteryCharging}
+                        title="Nothing is charging"
+                        description="When a driver plugs in and starts a charge, their session appears here within 30 seconds."
+                        className="py-20"
+                    />
+                </Card>
+            ) : (
+                <div className="space-y-5">
+                    <StatGrid columns={2}>
+                        <StatTile label="Sessions in progress" value={sessions.length} icon={Activity} tone="info" />
+                        <StatTile
+                            label="Energy delivered so far"
+                            value={`${totalKwh.toFixed(1)} kWh`}
+                            icon={Zap}
+                            tone="brand"
+                            hint="across all live sessions"
+                        />
+                    </StatGrid>
 
-        const hours = Math.floor(diffMs / (1000 * 60 * 60));
-        const minutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
+                    <ul className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        {sessions.map((session) => (
+                            <li key={session.id}>
+                                <Card className="h-full">
+                                    <div className="flex items-center justify-between gap-2 rounded-t-[var(--radius-card)] bg-ink-950 px-4 py-3">
+                                        <span className="flex items-center gap-2 text-sm font-medium text-white">
+                                            <Zap size={15} className="text-brand-500" fill="currentColor" />
+                                            Session #{session.id}
+                                        </span>
+                                        <Badge tone="success" dot>Charging</Badge>
+                                    </div>
 
-        if (hours > 0) return `${hours}h ${minutes}m`;
-        return `${minutes}m`;
+                                    <CardBody className="space-y-4">
+                                        <div className="min-w-0">
+                                            <p className="truncate text-sm font-medium text-ink-900">
+                                                {session.connector?.chargePoint?.location?.name || 'Unknown site'}
+                                            </p>
+                                            <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-ink-500">
+                                                <MapPin size={11} className="shrink-0" />
+                                                <span className="font-mono">{session.connector?.chargePoint?.hardwareId}</span>
+                                                {session.connector?.standard && ` · ${ocpiLabel(session.connector.standard)}`}
+                                            </p>
+                                        </div>
+
+                                        <div className="grid grid-cols-2 gap-2.5">
+                                            <Metric
+                                                icon={Clock}
+                                                label="Elapsed"
+                                                value={elapsed(session.startTime)}
+                                            />
+                                            <Metric
+                                                icon={Zap}
+                                                label="Energy"
+                                                value={`${Number(session.kwhConsumed || 0).toFixed(2)} kWh`}
+                                                tone="brand"
+                                            />
+                                        </div>
+
+                                        <div className="flex items-center gap-1.5 border-t border-ink-100 pt-3 text-xs">
+                                            <PoundSterling size={13} className="shrink-0 text-ink-400" />
+                                            {session.connector?.tariff ? (
+                                                <span className="truncate text-ink-600">
+                                                    <span className="font-medium text-ink-800">{session.connector.tariff.name}</span>
+                                                    {' · '}
+                                                    {session.connector.tariff.currency} {Number(session.connector.tariff.pricePerKwh).toFixed(2)}/kWh
+                                                </span>
+                                            ) : (
+                                                <span className="text-orange-700">No tariff — this session is free</span>
+                                            )}
+                                        </div>
+                                    </CardBody>
+                                </Card>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+        </>
+    );
+}
+
+function Metric({ icon: Icon, label, value, tone = 'neutral' }) {
+    const tones = {
+        neutral: 'border-ink-200 bg-ink-50 text-ink-900',
+        brand: 'border-brand-200 bg-brand-50 text-brand-800'
     };
 
     return (
-        <div className="space-y-6 max-w-7xl mx-auto">
-
-            {/* Header & Controls */}
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-200/60">
-                <div className="flex items-center space-x-4">
-                    <div className="p-3.5 bg-gradient-to-br from-blue-50 to-blue-100 rounded-xl text-blue-600 ring-1 ring-blue-200/50 shadow-inner relative">
-                        <Activity size={24} strokeWidth={2.5} />
-                        {/* Live pulsating dot */}
-                        <span className="absolute -top-1 -right-1 flex h-3.5 w-3.5">
-                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                            <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-blue-500 border-2 border-white"></span>
-                        </span>
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-semibold text-slate-950 tracking-tight">Live sessions</h2>
-                        <p className="text-sm text-slate-500 mt-1">Charging that is happening right now.</p>
-                    </div>
-                </div>
-
-                <button
-                    onClick={fetchLiveSessions}
-                    disabled={loading}
-                    className="flex items-center justify-center space-x-2 bg-white border border-slate-200 text-slate-700 px-4 py-2.5 rounded-xl hover:bg-slate-50 transition-all shadow-sm font-bold active:scale-95 disabled:opacity-50"
-                >
-                    {loading ? <BrandLoader size="xs" /> : <RefreshCw size={18} />}
-                    <span>Refresh</span>
-                </button>
-            </div>
-
-            {/* Live Sessions Grid */}
-            {loading && sessions.length === 0 ? (
-                <div className="bg-white rounded-2xl p-16 text-center border border-slate-200/60">
-                    <BrandLoader label="Loading live sessions" />
-                </div>
-            ) : sessions.length === 0 ? (
-                <div className="bg-white rounded-2xl p-16 text-center border border-slate-200/60 flex flex-col items-center">
-                    <BatteryCharging size={48} className="text-slate-300 mb-4" strokeWidth={1.5} />
-                    <h3 className="text-xl font-semibold text-slate-950 mb-1">Nothing is charging</h3>
-                    <p className="text-slate-500 font-medium text-sm max-w-md">
-                        There are currently no active sessions on your network. When a driver plugs in and initiates a charge, it will appear here instantly.
-                    </p>
-                </div>
-            ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-                    {sessions.map((session) => (
-                        <div key={session.id} className="bg-white rounded-2xl border border-slate-200/60 shadow-sm overflow-hidden flex flex-col hover:shadow-md transition-shadow">
-
-                            {/* Card Header */}
-                            <div className="bg-slate-900 px-5 py-4 flex justify-between items-center">
-                                <div className="flex items-center space-x-2 text-white">
-                                    <Zap size={18} className="text-amber-400 fill-amber-400/20" />
-                                    <span className="font-bold text-sm tracking-wide">SESSION #{session.id}</span>
-                                </div>
-                                <span className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2.5 py-1 rounded-full text-xs font-bold flex items-center">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5"></span> Delivering
-                                </span>
-                            </div>
-
-                            {/* Card Body */}
-                            <div className="p-5 flex-1 space-y-5">
-                                {/* Location & Hardware */}
-                                <div>
-                                    <h4 className="text-lg font-extrabold text-slate-900 mb-1">
-                                        {session.connector?.chargePoint?.location?.name || 'Unknown Location'}
-                                    </h4>
-                                    <div className="flex items-center text-sm font-medium text-slate-500 space-x-3">
-                                        <span className="flex items-center">
-                                            <Layers size={14} className="mr-1.5" />
-                                            {session.connector?.chargePoint?.hardwareId}
-                                        </span>
-                                        <span className="text-slate-300">•</span>
-                                        <span className="font-bold text-slate-700">{session.connector?.type.replace('_', ' ')}</span>
-                                    </div>
-                                </div>
-
-                                {/* Live Metrics */}
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div className="bg-slate-50 p-3 rounded-xl border border-slate-100">
-                                        <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1 flex items-center">
-                                            <Clock size={12} className="mr-1" /> Elapsed Time
-                                        </div>
-                                        <div className="text-lg font-extrabold text-slate-900">
-                                            {getDuration(session.startTime)}
-                                        </div>
-                                    </div>
-                                    <div className="bg-amber-50 p-3 rounded-xl border border-amber-100/50">
-                                        <div className="text-xs font-bold text-amber-600/70 uppercase tracking-wider mb-1 flex items-center">
-                                            <Zap size={12} className="mr-1" /> Energy Drawn
-                                        </div>
-                                        <div className="text-lg font-extrabold text-amber-600">
-                                            {session.kwhConsumed.toFixed(2)} <span className="text-sm">kWh</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* Tariff & Pricing */}
-                                <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
-                                    <div className="flex items-center text-sm font-medium text-slate-500">
-                                        <DollarSign size={16} className="mr-1 text-emerald-600" />
-                                        {session.connector?.tariff ? (
-                                            <span>
-                                                <span className="font-bold text-slate-700">{session.connector.tariff.name}</span>
-                                                <span className="ml-1 text-xs">({session.connector.tariff.pricePerKwh} {session.connector.tariff.currency}/kWh)</span>
-                                            </span>
-                                        ) : (
-                                            <span className="italic">Free Vend (No Tariff)</span>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-
-                        </div>
-                    ))}
-                </div>
-            )}
-
+        <div className={`rounded-xl border px-3 py-2.5 ${tones[tone]}`}>
+            <p className="flex items-center gap-1.5 text-xs opacity-70">
+                <Icon size={11} />
+                {label}
+            </p>
+            <p className="mt-0.5 text-base font-semibold tabular-nums">{value}</p>
         </div>
     );
 }

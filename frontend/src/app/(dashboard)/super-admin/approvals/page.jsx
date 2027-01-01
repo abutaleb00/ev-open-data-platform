@@ -1,280 +1,270 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import api from '@/lib/axios';
-import BrandLoader from '@/components/BrandLoader';
+import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
-    ShieldAlert, CheckCircle2, XCircle, MapPin,
-    Zap, Building2, Calendar, RefreshCw, X, MessageSquare
+    Building2, CheckCircle2, Clock, MapPin, MessageSquare, PencilLine,
+    RefreshCw, ShieldAlert, XCircle, Zap
 } from 'lucide-react';
 
+import api from '@/lib/axios';
+import { formatDate, ocpiLabel } from '@/lib/ocpi';
+import {
+    Badge, Button, Callout, Card, EmptyState, LoadingBlock, Modal, PageHeader,
+    Tabs, TextareaField, useToast, toastApiError
+} from '@/components/ui';
+
 export default function ApprovalsPage() {
-    const [activeTab, setActiveTab] = useState('locations');
+    const toast = useToast();
+
+    const [tab, setTab] = useState('locations');
     const [locations, setLocations] = useState([]);
     const [chargePoints, setChargePoints] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [processingId, setProcessingId] = useState(null);
+    const [refreshing, setRefreshing] = useState(false);
+    const [processingKey, setProcessingKey] = useState(null);
 
-    // Rejection Modal State
-    const [rejectModal, setRejectModal] = useState({ isOpen: false, type: null, id: null, title: '' });
+    const [rejecting, setRejecting] = useState(null);   // { kind, id, title }
     const [rejectNote, setRejectNote] = useState('');
+    const [submittingReject, setSubmittingReject] = useState(false);
 
-    const fetchQueue = async () => {
-        setLoading(true);
+    const fetchQueue = useCallback(async () => {
         try {
             const response = await api.get('/admin/moderation/submissions');
-            if (response.data.success) {
-                setLocations(response.data.data.locations);
-                setChargePoints(response.data.data.chargePoints);
+            if (response.data?.success) {
+                setLocations(response.data.data.locations || []);
+                setChargePoints(response.data.data.chargePoints || []);
             }
         } catch (error) {
-            console.error("Failed to load moderation queue", error);
+            toastApiError(toast, error, 'Could not load the approvals queue.');
         } finally {
             setLoading(false);
+            setRefreshing(false);
         }
-    };
-
-    useEffect(() => {
-        fetchQueue();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // Immediate Approval (No note needed)
-    const handleApprove = async (type, id) => {
-        await executeModeration(type, id, true, null);
-    };
+    useEffect(() => { fetchQueue(); }, [fetchQueue]);
 
-    // Open Rejection Modal
-    const promptReject = (type, id, title) => {
-        setRejectNote('');
-        setRejectModal({ isOpen: true, type, id, title });
-    };
-
-    // Confirm Rejection (Submit note)
-    const confirmReject = async (e) => {
-        e.preventDefault();
-        await executeModeration(rejectModal.type, rejectModal.id, false, rejectNote);
-        setRejectModal({ isOpen: false, type: null, id: null, title: '' });
-    };
-
-    // Core Moderation Execution
-    const executeModeration = async (type, id, approved, note) => {
-        setProcessingId(`${type}-${id}`);
+    const moderate = async (kind, id, approved, note) => {
+        setProcessingKey(`${kind}-${id}`);
         try {
-            const endpoint = type === 'location'
+            const endpoint = kind === 'location'
                 ? `/admin/moderation/locations/${id}/moderate`
                 : `/admin/moderation/charge-points/${id}/moderate`;
 
             const response = await api.patch(endpoint, { approved, note });
-            if (response.data.success) {
+            if (response.data?.success) {
+                toast.success(approved ? 'Approved' : 'Rejected', approved
+                    ? 'It is now eligible for the public feed.'
+                    : 'The operator can see your note and resubmit.');
                 await fetchQueue();
             }
         } catch (error) {
-            alert(error.response?.data?.message || "Action failed execution");
+            toastApiError(toast, error, 'That action could not be completed.');
         } finally {
-            setProcessingId(null);
+            setProcessingKey(null);
         }
     };
 
+    const confirmReject = async (event) => {
+        event.preventDefault();
+        if (!rejectNote.trim()) return;
+        setSubmittingReject(true);
+        await moderate(rejecting.kind, rejecting.id, false, rejectNote.trim());
+        setSubmittingReject(false);
+        setRejecting(null);
+        setRejectNote('');
+    };
+
+    const pendingLocations = locations.filter((l) => !l.isApproved).length;
+    const pendingChargePoints = chargePoints.filter((c) => !c.isApproved).length;
+
     return (
-        <div className="space-y-6 max-w-7xl mx-auto">
-            {/* Header banner */}
-            <div className="flex justify-between items-center bg-white p-6 rounded-2xl shadow-sm border border-slate-200/60">
-                <div className="flex items-center space-x-4">
-                    <div className="p-3.5 bg-gradient-to-br from-indigo-50 to-indigo-100 rounded-xl text-indigo-600 ring-1 ring-indigo-200/50 shadow-inner">
-                        <ShieldAlert size={24} strokeWidth={2.5} />
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-semibold text-slate-950 tracking-tight">Approvals</h2>
-                        <p className="text-sm text-slate-500 mt-1">New locations and charge points waiting to go on the public feed.</p>
-                    </div>
-                </div>
-                <button onClick={fetchQueue} className="p-2.5 text-slate-500 hover:text-slate-900 bg-slate-50 rounded-xl border border-slate-200 hover:shadow-sm transition-all">
-                    {loading ? <BrandLoader size="xs" /> : <RefreshCw size={18} />}
-                </button>
-            </div>
+        <>
+            <PageHeader
+                title="Approvals"
+                description="New sites and charge points waiting to go onto the public feed."
+                icon={ShieldAlert}
+                breadcrumbs={[{ label: 'Platform admin' }, { label: 'Approvals' }]}
+                meta={
+                    !loading && (
+                        pendingLocations + pendingChargePoints === 0
+                            ? <Badge tone="success" icon={CheckCircle2}>Queue is clear</Badge>
+                            : <Badge tone="warning" icon={Clock}>{pendingLocations + pendingChargePoints} waiting</Badge>
+                    )
+                }
+                actions={
+                    <Button variant="secondary" icon={RefreshCw} loading={refreshing} onClick={() => { setRefreshing(true); fetchQueue(); }}>
+                        Refresh
+                    </Button>
+                }
+            />
 
-            {/* Navigation Tabs */}
-            <div className="flex border-b border-slate-200 space-x-6">
-                <button
-                    onClick={() => setActiveTab('locations')}
-                    className={`pb-3 text-sm font-bold border-b-2 transition-all flex items-center space-x-2 ${activeTab === 'locations' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-900'}`}
-                >
-                    <MapPin size={16} />
-                    <span>Host Locations ({locations.length})</span>
-                </button>
-                <button
-                    onClick={() => setActiveTab('chargePoints')}
-                    className={`pb-3 text-sm font-bold border-b-2 transition-all flex items-center space-x-2 ${activeTab === 'chargePoints' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-900'}`}
-                >
-                    <Zap size={16} />
-                    <span>Hardware Terminals ({chargePoints.length})</span>
-                </button>
-            </div>
+            <Card>
+                <Tabs
+                    value={tab}
+                    onChange={setTab}
+                    items={[
+                        { value: 'locations', label: 'Sites', icon: MapPin, count: locations.length },
+                        { value: 'chargePoints', label: 'Charge points', icon: Zap, count: chargePoints.length }
+                    ]}
+                    className="px-2"
+                />
 
-            {/* Main Content Node */}
-            {loading ? (
-                <div className="bg-white rounded-2xl p-16 text-center border border-slate-200/60">
-                    <BrandLoader label="Processing verification queues" />
-                </div>
-            ) : activeTab === 'locations' ? (
-                /* LOCATIONS LISTING */
-                <div className="grid grid-cols-1 gap-4">
-                    {locations.length === 0 ? (
-                        <div className="bg-white p-12 text-center rounded-2xl text-slate-400 border border-slate-100">No sites submitted for appraisal.</div>
+                <div className="card-pad">
+                    {loading ? (
+                        <LoadingBlock label="Loading the queue" />
+                    ) : tab === 'locations' ? (
+                        locations.length === 0 ? (
+                            <EmptyState
+                                icon={CheckCircle2}
+                                title="No sites waiting"
+                                description="Everything submitted has been reviewed."
+                            />
+                        ) : (
+                            <ul className="space-y-3">
+                                {locations.map((loc) => (
+                                    <SubmissionCard
+                                        key={loc.id}
+                                        title={loc.name}
+                                        subtitle={[loc.address, loc.postcode].filter(Boolean).join(', ')}
+                                        operator={loc.company?.name}
+                                        approved={loc.isApproved}
+                                        note={loc.rejectionNote}
+                                        meta={[
+                                            `Submitted ${formatDate(loc.createdAt)}`,
+                                            `${loc._count?.chargePoints || 0} charge point${loc._count?.chargePoints === 1 ? '' : 's'}`
+                                        ]}
+                                        editHref={`/locations/enrich?id=${loc.id}`}
+                                        busy={processingKey === `location-${loc.id}`}
+                                        onApprove={() => moderate('location', loc.id, true, null)}
+                                        onReject={() => { setRejectNote(''); setRejecting({ kind: 'location', id: loc.id, title: loc.name }); }}
+                                    />
+                                ))}
+                            </ul>
+                        )
                     ) : (
-                        locations.map((loc) => (
-                            <div key={loc.id} className="bg-white p-6 rounded-2xl border border-slate-200/60 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-6 hover:border-slate-300 transition-colors">
-                                <div className="space-y-2">
-                                    <div className="flex items-center space-x-2">
-                                        <span className="text-xs px-2.5 py-0.5 rounded-md font-bold bg-slate-100 text-slate-700 uppercase tracking-wider flex items-center">
-                                            <Building2 size={12} className="mr-1" /> {loc.company?.name}
-                                        </span>
-                                        {loc.isApproved ? (
-                                            <span className="text-xs text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 rounded font-semibold">Live Dataset</span>
-                                        ) : (
-                                            <span className="text-xs text-amber-600 bg-amber-50 border border-amber-200 px-2 rounded font-semibold">Pending Verification</span>
-                                        )}
-                                    </div>
-                                    <h4 className="text-lg font-bold text-slate-900">{loc.name}</h4>
-                                    <p className="text-sm text-slate-500 font-medium">{loc.address}, {loc.postcode}</p>
-                                    <div className="text-xs text-slate-400 flex items-center space-x-4 pt-1">
-                                        <span className="flex items-center"><Calendar size={12} className="mr-1" /> Sub: {new Date(loc.createdAt).toLocaleDateString()}</span>
-                                        <span>• {loc._count?.chargePoints || 0} Terminals Attached</span>
-                                    </div>
-                                    {loc.rejectionNote && !loc.isApproved && (
-                                        <div className="mt-2 text-xs font-medium bg-red-50 text-red-600 p-2.5 rounded-lg border border-red-100 flex items-start">
-                                            <MessageSquare size={14} className="mr-1.5 mt-0.5 shrink-0" />
-                                            <span><strong>Rejected:</strong> {loc.rejectionNote}</span>
-                                        </div>
-                                    )}
-                                </div>
-
-                                <div className="flex items-center space-x-3 self-end md:self-center">
-                                    <button
-                                        disabled={processingId === `location-${loc.id}`}
-                                        onClick={() => promptReject('location', loc.id, loc.name)}
-                                        className="flex items-center space-x-1 text-xs font-bold px-4 py-2.5 border border-red-200 text-red-600 bg-red-50 hover:bg-red-100 rounded-xl transition-all disabled:opacity-50"
-                                    >
-                                        <XCircle size={14} />
-                                        <span>{loc.isApproved ? 'Revoke' : 'Reject'}</span>
-                                    </button>
-
-                                    {!loc.isApproved && (
-                                        <button
-                                            disabled={processingId === `location-${loc.id}`}
-                                            onClick={() => handleApprove('location', loc.id)}
-                                            className="flex items-center space-x-1 text-xs font-bold px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm rounded-xl transition-all disabled:opacity-50"
-                                        >
-                                            <CheckCircle2 size={14} />
-                                            <span>Approve & Publish</span>
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
-                        ))
+                        chargePoints.length === 0 ? (
+                            <EmptyState
+                                icon={CheckCircle2}
+                                title="No charge points waiting"
+                                description="Everything submitted has been reviewed."
+                            />
+                        ) : (
+                            <ul className="space-y-3">
+                                {chargePoints.map((cp) => (
+                                    <SubmissionCard
+                                        key={cp.id}
+                                        title={cp.hardwareId}
+                                        mono
+                                        subtitle={`At ${cp.location?.name || 'an unlinked site'}`}
+                                        operator={cp.location?.company?.name}
+                                        approved={cp.isApproved}
+                                        note={cp.rejectionNote}
+                                        meta={[
+                                            cp.connectors?.length
+                                                ? cp.connectors.map((c) => `${ocpiLabel(c.standard || c.type)} ${c.maxPowerKw} kW`).join(', ')
+                                                : 'No connectors configured'
+                                        ]}
+                                        busy={processingKey === `cp-${cp.id}`}
+                                        onApprove={() => moderate('cp', cp.id, true, null)}
+                                        onReject={() => { setRejectNote(''); setRejecting({ kind: 'cp', id: cp.id, title: cp.hardwareId }); }}
+                                    />
+                                ))}
+                            </ul>
+                        )
                     )}
                 </div>
-            ) : (
-                /* CHARGE POINTS LISTING */
-                <div className="grid grid-cols-1 gap-4">
-                    {chargePoints.length === 0 ? (
-                        <div className="bg-white p-12 text-center rounded-2xl text-slate-400 border border-slate-100">No hardware machines submitted for processing.</div>
-                    ) : (
-                        chargePoints.map((cp) => (
-                            <div key={cp.id} className="bg-white p-6 rounded-2xl border border-slate-200/60 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-6 hover:border-slate-300 transition-colors">
-                                <div className="space-y-1.5">
-                                    <div className="flex items-center space-x-2">
-                                        <span className="text-xs px-2 py-0.5 rounded bg-slate-100 font-mono text-slate-600 font-bold">HW: {cp.hardwareId}</span>
-                                        {cp.isApproved ? (
-                                            <span className="text-xs text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 rounded font-semibold">Approved</span>
-                                        ) : (
-                                            <span className="text-xs text-amber-600 bg-amber-50 border border-amber-200 px-2 rounded font-semibold">Awaiting Approval</span>
-                                        )}
-                                    </div>
-                                    <h4 className="text-base font-bold text-slate-900">Assigned Site: {cp.location?.name || 'Unlinked'}</h4>
-                                    <div className="text-xs text-slate-500 font-medium">
-                                        Outlets Configured: {cp.connectors?.map(c => `${c.type} (${c.maxPowerKw}kW)`).join(', ') || 'None'}
-                                    </div>
-                                    {cp.rejectionNote && !cp.isApproved && (
-                                        <div className="mt-2 text-xs font-medium bg-red-50 text-red-600 p-2.5 rounded-lg border border-red-100 flex items-start">
-                                            <MessageSquare size={14} className="mr-1.5 mt-0.5 shrink-0" />
-                                            <span><strong>Rejected:</strong> {cp.rejectionNote}</span>
-                                        </div>
-                                    )}
-                                </div>
+            </Card>
 
-                                <div className="flex items-center space-x-3 self-end md:self-center">
-                                    <button
-                                        disabled={processingId === `cp-${cp.id}`}
-                                        onClick={() => promptReject('cp', cp.id, cp.hardwareId)}
-                                        className="flex items-center space-x-1 text-xs font-bold px-4 py-2.5 border border-red-200 text-red-600 bg-red-50 hover:bg-red-100 rounded-xl transition-all disabled:opacity-50"
-                                    >
-                                        <XCircle size={14} />
-                                        <span>{cp.isApproved ? 'Revoke' : 'Reject'}</span>
-                                    </button>
+            <Modal
+                open={Boolean(rejecting)}
+                onClose={() => setRejecting(null)}
+                size="md"
+                title={rejecting?.title ? `Reject "${rejecting.title}"?` : 'Reject submission'}
+                description="The operator sees your note, so be specific about what they need to change."
+                icon={ShieldAlert}
+                footer={
+                    <>
+                        <Button variant="secondary" onClick={() => setRejecting(null)} disabled={submittingReject}>
+                            Cancel
+                        </Button>
+                        <Button
+                            variant="danger"
+                            onClick={confirmReject}
+                            loading={submittingReject}
+                            disabled={!rejectNote.trim()}
+                        >
+                            Reject and notify
+                        </Button>
+                    </>
+                }
+            >
+                <form onSubmit={confirmReject} className="space-y-4">
+                    <Callout tone="neutral" icon={MessageSquare}>
+                        This keeps the record in the portal but out of the public feed until it is resubmitted
+                        and approved.
+                    </Callout>
+                    <TextareaField
+                        label="Why are you rejecting it?"
+                        required
+                        rows={4}
+                        placeholder="e.g. The map pin is about 400 m from the postcode — please correct the coordinates."
+                        value={rejectNote}
+                        onChange={setRejectNote}
+                    />
+                </form>
+            </Modal>
+        </>
+    );
+}
 
-                                    {!cp.isApproved && (
-                                        <button
-                                            disabled={processingId === `cp-${cp.id}`}
-                                            onClick={() => handleApprove('cp', cp.id)}
-                                            className="flex items-center space-x-1 text-xs font-bold px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm rounded-xl transition-all disabled:opacity-50"
-                                        >
-                                            <CheckCircle2 size={14} />
-                                            <span>Approve Machine</span>
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
-                        ))
+function SubmissionCard({ title, subtitle, operator, approved, note, meta = [], editHref, busy, onApprove, onReject, mono = false }) {
+    return (
+        <li className="rounded-xl border border-ink-200 bg-white p-4 transition-colors hover:border-ink-300">
+            <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
+                <div className="min-w-0 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                        {operator && <Badge tone="neutral"><Building2 size={11} />{operator}</Badge>}
+                        {approved
+                            ? <Badge tone="success" icon={CheckCircle2}>On the feed</Badge>
+                            : <Badge tone="warning" icon={Clock}>Waiting for approval</Badge>}
+                    </div>
+
+                    <div className="min-w-0">
+                        <p className={`truncate text-base font-medium text-ink-900 ${mono ? 'font-mono' : ''}`}>{title}</p>
+                        {subtitle && <p className="truncate text-sm text-ink-500">{subtitle}</p>}
+                    </div>
+
+                    {meta.length > 0 && (
+                        <p className="text-xs text-ink-400">{meta.filter(Boolean).join('  ·  ')}</p>
+                    )}
+
+                    {note && !approved && (
+                        <Callout tone="danger" icon={MessageSquare} title="Previously rejected" className="mt-2">
+                            {note}
+                        </Callout>
                     )}
                 </div>
-            )}
 
-            {/* Rejection Note Modal */}
-            {rejectModal.isOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-                    <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm" onClick={() => setRejectModal({ isOpen: false })}></div>
-
-                    <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-slate-200">
-                        <div className="flex items-center justify-between px-6 py-5 border-b border-slate-100 bg-red-50/50">
-                            <h3 className="text-lg font-extrabold text-red-700 flex items-center">
-                                <ShieldAlert size={20} className="mr-2" /> Revoke Verification
-                            </h3>
-                            <button onClick={() => setRejectModal({ isOpen: false })} className="text-slate-400 hover:text-slate-700 hover:bg-slate-200/50 p-1.5 rounded-full transition-colors">
-                                <X size={20} strokeWidth={2.5} />
-                            </button>
-                        </div>
-
-                        <form onSubmit={confirmReject} className="p-6 space-y-4">
-                            <p className="text-sm font-medium text-slate-600">
-                                You are about to reject/revoke <span className="font-bold text-slate-900">"{rejectModal.title}"</span>. Please provide a reason to the operator so they can correct the issue.
-                            </p>
-
-                            <div>
-                                <label className="block text-sm font-bold text-slate-700 mb-1.5">Rejection Reason</label>
-                                <textarea
-                                    required
-                                    rows="4"
-                                    value={rejectNote}
-                                    onChange={(e) => setRejectNote(e.target.value)}
-                                    placeholder="e.g., GPS coordinates do not match the provided address..."
-                                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-500/30 focus:border-red-500 text-sm transition-all shadow-sm"
-                                ></textarea>
-                            </div>
-
-                            <div className="flex space-x-3 mt-6 pt-4">
-                                <button type="button" onClick={() => setRejectModal({ isOpen: false })} className="flex-1 px-4 py-3 border border-slate-200 text-slate-700 font-bold rounded-xl hover:bg-slate-50 transition-colors">
-                                    Cancel
-                                </button>
-                                <button type="submit" disabled={!rejectNote.trim()} className="flex-1 px-4 py-3 bg-red-600 text-white font-bold rounded-xl hover:bg-red-700 transition-all shadow-md hover:shadow-lg disabled:opacity-50">
-                                    Confirm Rejection
-                                </button>
-                            </div>
-                        </form>
-                    </div>
+                <div className="flex shrink-0 items-center gap-2 self-end md:self-center">
+                    {editHref && (
+                        <Link prefetch={false} href={editHref} className="btn btn-ghost btn-sm">
+                            <PencilLine size={13} />
+                            Review
+                        </Link>
+                    )}
+                    <Button variant="dangerGhost" size="sm" icon={XCircle} onClick={onReject} disabled={busy}>
+                        {approved ? 'Remove from feed' : 'Reject'}
+                    </Button>
+                    {!approved && (
+                        <Button variant="primary" size="sm" icon={CheckCircle2} loading={busy} onClick={onApprove}>
+                            Approve
+                        </Button>
+                    )}
                 </div>
-            )}
-
-        </div>
+            </div>
+        </li>
     );
 }

@@ -1,113 +1,122 @@
 'use client';
 
 import Link from 'next/link';
-import { Zap, Mail, MapPin, Globe, Terminal, FileText, CheckCircle2 } from 'lucide-react';
+import { Zap, Mail, MapPin, Terminal, FileText, Globe } from 'lucide-react';
+
+const COLUMNS = [
+    {
+        heading: 'Open data',
+        icon: Terminal,
+        iconClass: 'text-brand-400',
+        links: [
+            { label: 'Locations feed', href: '/open-data/docs' },
+            { label: 'Tariffs feed', href: '/open-data/docs' },
+            { label: 'Controlled vocabularies', href: '/open-data/docs' },
+        ],
+    },
+    {
+        heading: 'For operators',
+        icon: FileText,
+        iconClass: 'text-volt-400',
+        links: [
+            { label: 'Sign in', href: '/login' },
+            { label: 'Create an account', href: '/register' },
+            { label: 'How it works', href: '/#how-it-works' },
+        ],
+    },
+];
 
 export default function Footer() {
     return (
-        <footer className="relative bg-slate-950 text-slate-400 border-t border-slate-900 pt-20 pb-10 overflow-hidden select-none">
-            {/* Color Mesh glow patterns inside base footer */}
-            <div className="absolute inset-0 bg-[radial-gradient(circle_at_bottom_right,rgba(255,175,0,0.05),transparent_50%)]" />
-            <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(115,203,68,0.02),transparent_45%)]" />
+        <footer className="relative overflow-hidden border-t border-white/5 bg-ink-950 text-ink-400">
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_90%_0%,rgba(245,165,36,0.07),transparent_50%)]" />
 
-            <div className="max-w-7xl mx-auto px-6 relative z-10">
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 pb-16 border-b border-slate-900">
+            <div className="relative mx-auto w-full max-w-7xl px-4 pb-10 pt-16 sm:px-6 lg:px-8 lg:pt-20">
+                <div className="grid grid-cols-1 gap-10 border-b border-white/5 pb-12 lg:grid-cols-12 lg:gap-12">
 
-                    {/* Brand Meta Column */}
-                    <div className="lg:col-span-4 space-y-5">
-                        <div className="flex items-center space-x-3">
-                            <div className="p-2.5 bg-[#FFAF00] rounded-xl text-slate-950 shadow-lg shadow-[#FFAF00]/10">
-                                <Zap size={20} fill="currentColor" />
-                            </div>
-                            <span className="text-lg font-semibold text-white tracking-tight">EV Data Hub</span>
-                        </div>
-                        <p className="text-sm text-slate-400 leading-relaxed max-w-sm">
-                            A multi-tenant platform for EV charge point operators to manage their infrastructure and publish an open, OCPI-compliant data feed for maps, apps and roaming partners.
+                    {/* Brand */}
+                    <div className="lg:col-span-5">
+                        <Link prefetch={false} href="/" className="inline-flex items-center gap-2.5">
+                            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-500 text-ink-950">
+                                <Zap size={19} fill="currentColor" />
+                            </span>
+                            <span className="text-base font-bold tracking-tight text-white">EV Data Hub</span>
+                        </Link>
+
+                        <p className="mt-4 max-w-sm text-sm leading-relaxed text-ink-400">
+                            A multi-tenant platform for EV charge point operators to manage their
+                            infrastructure and publish an open, OCPI 2.2.1 compliant data feed for maps,
+                            apps and roaming partners.
                         </p>
 
-                        {/* Live Micro Status Block */}
-                        <div className="inline-flex items-center space-x-2 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-xl">
-                            <span className="h-2 w-2 bg-[#73CB44] rounded-full animate-pulse" />
-                            <span className="text-xs text-slate-300">Public feed</span>
-                            <span className="text-xs font-medium text-[#73CB44]">Online</span>
+                        <div className="mt-5 inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2">
+                            <span className="relative flex h-2 w-2">
+                                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-volt-400 opacity-75" />
+                                <span className="relative inline-flex h-2 w-2 rounded-full bg-volt-400" />
+                            </span>
+                            <span className="text-xs font-semibold text-ink-300">Public feed updates in real time</span>
                         </div>
                     </div>
 
-                    {/* Navigation Directories */}
-                    <div className="lg:col-span-8 grid grid-cols-2 md:grid-cols-3 gap-8">
+                    {/* Link columns */}
+                    <div className="grid grid-cols-2 gap-8 sm:grid-cols-3 lg:col-span-7">
+                        {COLUMNS.map((column) => (
+                            <div key={column.heading}>
+                                <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
+                                    <column.icon size={14} className={column.iconClass} />
+                                    {column.heading}
+                                </h3>
+                                <ul className="mt-4 space-y-3">
+                                    {column.links.map((link) => (
+                                        <li key={link.label}>
+                                            <Link
+                                                prefetch={false}
+                                                href={link.href}
+                                                className="group inline-flex items-center gap-2 text-sm text-ink-400 transition-colors hover:text-white"
+                                            >
+                                                <span className="h-1 w-1 rounded-full bg-white/20 transition-colors group-hover:bg-brand-400" />
+                                                {link.label}
+                                            </Link>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </div>
+                        ))}
 
-                        {/* Stream Core Cluster */}
-                        <div className="space-y-4">
-                            <h4 className="text-sm font-medium text-slate-200 flex items-center">
-                                <Terminal size={14} className="mr-1.5 text-[#F5A524]" /> Open data
-                            </h4>
-                            <ul className="text-sm text-slate-400 space-y-3">
-                                <li>
-                                    <Link prefetch={false} href="/open-data/docs" className="hover:text-white transition-colors flex items-center group cursor-pointer">
-                                        <span className="h-1 w-1 bg-slate-700 rounded-full mr-2 group-hover:bg-[#FFAF00] transition-colors" />
-                                        Locations JSON Feed
-                                    </Link>
-                                </li>
-                                <li>
-                                    <Link prefetch={false} href="/open-data/docs" className="hover:text-white transition-colors flex items-center group cursor-pointer">
-                                        <span className="h-1 w-1 bg-slate-700 rounded-full mr-2 group-hover:bg-[#73CB44] transition-colors" />
-                                        Tariffs JSON Feed
-                                    </Link>
-                                </li>
-                            </ul>
-                        </div>
-
-                        {/* Public Interfaces & Dashboard Portal Scope */}
-                        <div className="space-y-4">
-                            <h4 className="text-sm font-medium text-slate-200 flex items-center">
-                                <FileText size={14} className="mr-1.5 text-[#73CB44]" /> For operators
-                            </h4>
-                            <ul className="text-sm text-slate-400 space-y-3">
-                                <li>
-                                    <Link prefetch={false} href="/login" className="hover:text-white transition-colors block cursor-pointer">
-                                        Sign in
-                                    </Link>
-                                </li>
-                                <li>
-                                    <Link prefetch={false} href="/register" className="hover:text-white transition-colors block cursor-pointer">
-                                        Create an account
-                                    </Link>
-                                </li>
-                            </ul>
-                        </div>
-
-                        {/* Contact info cluster */}
-                        <div className="space-y-4 col-span-2 md:col-span-1">
-                            <h4 className="text-sm font-medium text-slate-200 flex items-center">
-                                <Globe size={14} className="mr-1.5 text-slate-400" /> Contact
-                            </h4>
-                            <div className="text-sm text-slate-400 space-y-3">
-                                <p className="flex items-start"><MapPin size={14} className="text-slate-600 mr-2 shrink-0 mt-0.5" />London, United Kingdom</p>
-                                <p className="flex items-center"><Mail size={14} className="text-slate-600 mr-2 shrink-0" /><a href="mailto:ops@evopen.co.uk" className="hover:text-white transition-colors">ops@evopen.co.uk</a></p>
+                        <div className="col-span-2 sm:col-span-1">
+                            <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
+                                <Globe size={14} className="text-ink-400" />
+                                Contact
+                            </h3>
+                            <div className="mt-4 space-y-3 text-sm text-ink-400">
+                                <p className="flex items-start gap-2">
+                                    <MapPin size={14} className="mt-0.5 shrink-0 text-ink-600" />
+                                    London, United Kingdom
+                                </p>
+                                <p className="flex items-center gap-2">
+                                    <Mail size={14} className="shrink-0 text-ink-600" />
+                                    <a href="mailto:ops@evopen.co.uk" className="transition-colors hover:text-white">
+                                        ops@evopen.co.uk
+                                    </a>
+                                </p>
                             </div>
                         </div>
-
                     </div>
                 </div>
 
-                {/* Bottom Base Legal Bar */}
-                <div className="pt-8 flex flex-col md:flex-row justify-between items-center gap-4 text-sm text-slate-500">
-                    <div className="flex flex-col md:flex-row items-center gap-2 md:gap-6 text-center md:text-left">
-                        <p>© {new Date().getFullYear()} EV Data Hub. All rights reserved.</p>
-                        <div className="flex space-x-4 text-slate-600">
-                            <span className="hover:text-slate-400 cursor-pointer transition-colors">Privacy Rules</span>
-                            <span>•</span>
-                            <span className="hover:text-slate-400 cursor-pointer transition-colors">OCPI Terms</span>
-                        </div>
-                    </div>
-
-                    {/* Live Infrastructure Sync Stamp */}
-                    <div className="flex items-center space-x-2 bg-slate-900 border border-slate-800 px-4 py-2 rounded-xl text-slate-400">
-                        <CheckCircle2 size={14} className="text-[#73CB44] animate-pulse" />
-                        <span className="text-xs">Connections secured</span>
+                {/* Legal bar */}
+                <div className="flex flex-col items-center justify-between gap-4 pt-8 text-sm text-ink-500 md:flex-row">
+                    <p className="text-center md:text-left">
+                        © {new Date().getFullYear()} EV Data Hub. All rights reserved.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
+                        <span className="cursor-pointer transition-colors hover:text-ink-300">Privacy</span>
+                        <span className="cursor-pointer transition-colors hover:text-ink-300">OCPI terms</span>
+                        <span className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 font-mono text-[11px] font-semibold text-ink-400">
+                            OCPI 2.2.1
+                        </span>
                     </div>
                 </div>
-
             </div>
         </footer>
     );

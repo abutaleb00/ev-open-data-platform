@@ -1,5 +1,4 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 
 // Generates a fallback operator reference ID if the payload doesn't supply one
 const generateOperatorRef = (name) => {

@@ -1,103 +1,159 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
-import api from '@/lib/axios';
-import { useAuthStore } from '@/store/authStore';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Cookies from 'js-cookie';
-import BrandLoader from '@/components/BrandLoader';
 import {
-    Settings as SettingsIcon, User, Shield, Save,
-    Building2, Mail, CheckCircle2, Lock, Eye, EyeOff,
-    Phone, MapPin, Camera, AlertCircle
+    BadgeCheck, Building2, Calendar, Camera, Check, Eye, EyeOff, Lock, Mail,
+    MapPin, Phone, Save, Settings as SettingsIcon, Shield, ShieldAlert, Trash2,
+    Upload, User, X
 } from 'lucide-react';
 
-export default function SettingsPage() {
-    const { login } = useAuthStore();
-    const [activeTab, setActiveTab] = useState('profile');
+import api from '@/lib/axios';
+import { useAuthStore } from '@/store/authStore';
+import { formatDate } from '@/lib/ocpi';
+import {
+    Badge, Button, Callout, Card, CardBody, CardHeader, Field, humanise,
+    LoadingBlock, PageHeader, SplitLayout, Tabs, TextField, useToast, toastApiError
+} from '@/components/ui';
 
-    // UI States
-    const [fetchingData, setFetchingData] = useState(true);
-    const [savingProfile, setSavingProfile] = useState(false);
-    const [profileSuccess, setProfileSuccess] = useState('');
+// A pasted data: URI is a whole image, not a link. Dumping 40KB of base64 into
+// a text input is unreadable and unedited, so those are shown as a chip instead.
+const isEmbedded = (value) => typeof value === 'string' && value.startsWith('data:');
 
-    // Form States
-    const [formData, setFormData] = useState({
-        name: '',
-        email: '',
-        phoneNumber: '',
-        avatarUrl: '',
-        locationStr: ''
+// Avatars are stored inline on the user row - there is no upload endpoint for
+// them - so a picked file is downscaled before it becomes a data URI. Without
+// this a 4MB phone photo would be base64'd straight into the database.
+const AVATAR_PX = 256;
+
+function fileToAvatarDataUrl(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('That file could not be read.'));
+        reader.onload = () => {
+            const img = new Image();
+            img.onerror = () => reject(new Error('That file is not an image we can read.'));
+            img.onload = () => {
+                const side = Math.min(img.width, img.height);
+                const canvas = document.createElement('canvas');
+                canvas.width = AVATAR_PX;
+                canvas.height = AVATAR_PX;
+                const ctx = canvas.getContext('2d');
+                // Centre-crop to a square first, so a portrait photo doesn't squash.
+                ctx.drawImage(
+                    img,
+                    (img.width - side) / 2, (img.height - side) / 2, side, side,
+                    0, 0, AVATAR_PX, AVATAR_PX
+                );
+                resolve(canvas.toDataURL('image/jpeg', 0.82));
+            };
+            img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
     });
-    const [parentCompany, setParentCompany] = useState(null);
-    const [userRole, setUserRole] = useState('');
+}
 
-    // Password States
+const PASSWORD_RULES = [
+    { id: 'length', label: 'At least 8 characters', test: (v) => v.length >= 8 },
+    { id: 'case', label: 'Mixes upper and lower case', test: (v) => /[a-z]/.test(v) && /[A-Z]/.test(v) },
+    { id: 'number', label: 'Contains a number or symbol', test: (v) => /[\d\W_]/.test(v) },
+];
+
+export default function AccountSettingsPage() {
+    const { login } = useAuthStore();
+    const toast = useToast();
+    const fileInput = useRef(null);
+
+    const [tab, setTab] = useState('profile');
+    const [loading, setLoading] = useState(true);
+    const [savingProfile, setSavingProfile] = useState(false);
     const [changingPassword, setChangingPassword] = useState(false);
-    const [passwordSuccess, setPasswordSuccess] = useState('');
-    const [passwordError, setPasswordError] = useState('');
+
+    const [profile, setProfile] = useState({ name: '', email: '', phoneNumber: '', avatarUrl: '', locationStr: '' });
+    const [account, setAccount] = useState(null);
+    const [company, setCompany] = useState(null);
+    const [role, setRole] = useState('');
+
     const [passwords, setPasswords] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+    const [visible, setVisible] = useState({ current: false, next: false, confirm: false });
+    const [passwordError, setPasswordError] = useState('');
 
-    // Password Visibility
-    const [showCurrent, setShowCurrent] = useState(false);
-    const [showNew, setShowNew] = useState(false);
-    const [showConfirm, setShowConfirm] = useState(false);
-
-    // --- Live DB Profile Hydration Loop ---
-    const loadFreshProfile = useCallback(async () => {
-        setFetchingData(true);
+    const load = useCallback(async () => {
         try {
             const response = await api.get('/users/profile');
-            if (response.data.success) {
-                const dbUser = response.data.data;
-                setFormData({
-                    name: dbUser.name || '',
-                    email: dbUser.email || '',
-                    phoneNumber: dbUser.phoneNumber || '',
-                    avatarUrl: dbUser.avatarUrl || '',
-                    locationStr: dbUser.locationStr || ''
+            if (response.data?.success) {
+                const me = response.data.data;
+                setProfile({
+                    name: me.name || '',
+                    email: me.email || '',
+                    phoneNumber: me.phoneNumber || '',
+                    avatarUrl: me.avatarUrl || '',
+                    locationStr: me.locationStr || ''
                 });
-                setParentCompany(dbUser.company);
-                setUserRole(dbUser.role);
+                setAccount({
+                    status: me.status || 'ACTIVE',
+                    isActivated: Boolean(me.isActivated),
+                    createdAt: me.createdAt || null
+                });
+                setCompany(me.company || null);
+                setRole(me.role || '');
             }
         } catch (error) {
-            console.error("Failed to fetch fresh profile data:", error);
+            toastApiError(toast, error, 'Could not load your account.');
         } finally {
-            setFetchingData(false);
+            setLoading(false);
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    useEffect(() => {
-        loadFreshProfile();
-    }, [loadFreshProfile]);
+    useEffect(() => { load(); }, [load]);
 
-    const handleSaveProfile = async (e) => {
-        e.preventDefault();
+    const saveProfile = async (event) => {
+        event.preventDefault();
         setSavingProfile(true);
-        setProfileSuccess('');
-
         try {
-            const response = await api.put('/users/profile', formData);
-            if (response.data.success) {
-                setProfileSuccess('Profile saved.');
-                const currentToken = Cookies.get('token');
-                // Sync updated user context with the state store globally
-                login(response.data.data, currentToken);
-                setTimeout(() => setProfileSuccess(''), 3000);
+            const response = await api.put('/users/profile', profile);
+            if (response.data?.success) {
+                // Keep the shell's header and avatar in step with what was saved.
+                login(response.data.data, Cookies.get('token'));
+                toast.success('Saved', 'Your profile is up to date.');
             }
         } catch (error) {
-            alert(error.response?.data?.message || 'Could not save your profile.');
+            toastApiError(toast, error, 'Could not save your profile.');
         } finally {
             setSavingProfile(false);
         }
     };
 
-    const handleChangePassword = async (e) => {
-        e.preventDefault();
-        setPasswordError('');
-        setPasswordSuccess('');
+    const pickAvatar = async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
 
+        if (!file.type.startsWith('image/')) {
+            toast.warning('Not an image', 'Choose a JPEG, PNG or WebP file.');
+            return;
+        }
+
+        try {
+            const dataUrl = await fileToAvatarDataUrl(file);
+            setProfile((p) => ({ ...p, avatarUrl: dataUrl }));
+            toast.info('Photo ready', 'Save your changes to keep it.');
+        } catch (error) {
+            toast.error('Could not use that image', error.message);
+        }
+    };
+
+    const changePassword = async (event) => {
+        event.preventDefault();
+        setPasswordError('');
+
+        if (passwords.newPassword.length < 8) {
+            setPasswordError('Use at least 8 characters.');
+            return;
+        }
         if (passwords.newPassword !== passwords.confirmPassword) {
-            return setPasswordError('New passwords do not match.');
+            setPasswordError('The two new passwords do not match.');
+            return;
         }
 
         setChangingPassword(true);
@@ -106,331 +162,366 @@ export default function SettingsPage() {
                 currentPassword: passwords.currentPassword,
                 newPassword: passwords.newPassword
             });
-            if (response.data.success) {
-                setPasswordSuccess('Password updated.');
+            if (response.data?.success) {
                 setPasswords({ currentPassword: '', newPassword: '', confirmPassword: '' });
-                setTimeout(() => setPasswordSuccess(''), 3000);
+                toast.success('Password changed', 'Use the new one next time you sign in.');
             }
         } catch (error) {
-            setPasswordError(error.response?.data?.message || 'Could not update your password.');
+            const message = error.response?.data?.message || 'Could not change your password.';
+            setPasswordError(message);
         } finally {
             setChangingPassword(false);
         }
     };
 
-    if (fetchingData) {
-        return (
-            <div className="flex flex-col items-center justify-center p-24 text-slate-400 space-y-4">
-                <BrandLoader label="Loading your account" />
-            </div>
-        );
-    }
+    const initials = useMemo(() => (
+        profile.name
+            ? profile.name.split(' ').map((p) => p[0]).join('').toUpperCase().slice(0, 2)
+            : (profile.email?.charAt(0).toUpperCase() || 'U')
+    ), [profile.name, profile.email]);
+
+    if (loading) return <LoadingBlock label="Loading your account" />;
+
+    const passwordsMatch =
+        passwords.confirmPassword.length > 0 && passwords.newPassword === passwords.confirmPassword;
 
     return (
-        <div className="max-w-5xl mx-auto space-y-8 px-4 py-2 select-none">
+        <>
+            <PageHeader
+                title="Account settings"
+                description="Your details, how people reach you, and your password."
+                icon={SettingsIcon}
+                breadcrumbs={[{ label: 'Your profile' }, { label: 'Account settings' }]}
+                meta={
+                    <>
+                        <Badge tone="neutral" icon={Shield}>{humanise(role)}</Badge>
+                        {company?.name && <Badge tone="neutral" icon={Building2}>{company.name}</Badge>}
+                    </>
+                }
+            />
 
-            {/* Premium Immersive Header Banner */}
-            <div className="bg-white p-6 sm:p-8 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="flex items-center gap-4">
-                    <div className="h-12 w-12 bg-amber-50 border border-amber-100 rounded-xl text-amber-600 flex items-center justify-center">
-                        <SettingsIcon size={22} />
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-semibold text-slate-950 tracking-tight">Account settings</h2>
-                        <p className="text-sm text-slate-500 mt-1">Your name, contact details, and password.</p>
-                    </div>
-                </div>
-            </div>
+            <SplitLayout
+                aside={
+                    <>
+                        <Card>
+                            <CardHeader title="Account" subtitle="Set by the platform, not by you." icon={BadgeCheck} />
+                            <CardBody>
+                                <dl className="space-y-3 text-sm">
+                                    <SummaryRow icon={Shield} label="Role" value={humanise(role)} />
+                                    {company?.name && (
+                                        <SummaryRow icon={Building2} label="Operator" value={company.name} />
+                                    )}
+                                    <SummaryRow
+                                        icon={Mail}
+                                        label="Email verified"
+                                        value={
+                                            account?.isActivated
+                                                ? <Badge tone="success" dot>Verified</Badge>
+                                                : <Badge tone="warning" dot>Not verified</Badge>
+                                        }
+                                    />
+                                    <SummaryRow
+                                        icon={BadgeCheck}
+                                        label="Status"
+                                        value={
+                                            account?.status === 'ACTIVE'
+                                                ? <Badge tone="success" dot>Active</Badge>
+                                                : <Badge tone="danger" dot>{humanise(account?.status || 'Unknown')}</Badge>
+                                        }
+                                    />
+                                    {account?.createdAt && (
+                                        <SummaryRow icon={Calendar} label="Member since" value={formatDate(account.createdAt)} />
+                                    )}
+                                </dl>
+                            </CardBody>
+                        </Card>
 
-            <div className="flex flex-col md:flex-row gap-6 items-start">
+                        <Callout tone="neutral" icon={ShieldAlert} title="Need your email or role changed?">
+                            Both are set by a platform administrator. Ask one rather than creating a second
+                            account — an audit trail follows the account, not the person.
+                        </Callout>
+                    </>
+                }
+            >
+                {/* Identity header: the one place the whole account is visible at a glance. */}
+                <Card>
+                    <CardBody className="flex flex-col items-center gap-5 text-center sm:flex-row sm:text-left">
+                        <div className="relative shrink-0">
+                            {profile.avatarUrl ? (
+                                <img
+                                    src={profile.avatarUrl}
+                                    alt=""
+                                    className="h-20 w-20 rounded-2xl border border-ink-200 object-cover"
+                                />
+                            ) : (
+                                <span className="flex h-20 w-20 items-center justify-center rounded-2xl bg-ink-900 text-2xl font-bold text-white">
+                                    {initials}
+                                </span>
+                            )}
+                            <button
+                                type="button"
+                                onClick={() => fileInput.current?.click()}
+                                className="absolute -bottom-1.5 -right-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl border border-ink-200 bg-white text-ink-600 shadow-sm transition-colors hover:border-brand-300 hover:text-brand-700"
+                                aria-label="Change profile photo"
+                                title="Change profile photo"
+                            >
+                                <Camera size={15} />
+                            </button>
+                        </div>
 
-                {/* Left Navigation Sidebar Hub */}
-                <div className="w-full md:w-64 shrink-0 bg-white p-3 rounded-3xl border border-slate-200 shadow-sm space-y-1">
-                    <button
-                        onClick={() => setActiveTab('profile')}
-                        className={`w-full flex cursor-pointer items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all ${activeTab === 'profile'
-                                ? 'bg-slate-950 text-white'
-                                : 'text-slate-600 hover:text-slate-950 hover:bg-slate-50'
-                            }`}
-                    >
-                        <User size={16} />
-                        <span>Profile</span>
-                    </button>
-                    <button
-                        onClick={() => setActiveTab('security')}
-                        className={`w-full flex cursor-pointer items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all ${activeTab === 'security'
-                                ? 'bg-slate-950 text-white'
-                                : 'text-slate-600 hover:text-slate-950 hover:bg-slate-50'
-                            }`}
-                    >
-                        <Shield size={16} />
-                        <span>Password</span>
-                    </button>
-                </div>
+                        <div className="min-w-0 flex-1">
+                            <h2 className="truncate text-xl font-bold tracking-tight text-ink-950">
+                                {profile.name || 'No name set'}
+                            </h2>
+                            <p className="mt-0.5 truncate text-sm text-ink-500">{profile.email}</p>
 
-                {/* Right Interactive Presentation Window */}
-                <div className="flex-1 w-full">
-
-                    {/* INTERACTIVE COMPONENT TAB 1: USER ACCOUNT DATA METADATA */}
-                    {activeTab === 'profile' && (
-                        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden animate-in fade-in slide-in-from-bottom-3 duration-200">
-                            <div className="px-6 py-5 border-b border-slate-100 bg-slate-50/50">
-                                <h3 className="text-base font-semibold text-slate-950">Profile</h3>
-                                <p className="text-sm text-slate-500 mt-1">This is what other admins see on your account.</p>
+                            <div className="mt-3 flex flex-wrap justify-center gap-1.5 sm:justify-start">
+                                <Badge tone="neutral" icon={Shield}>{humanise(role)}</Badge>
+                                {company?.name && <Badge tone="neutral" icon={Building2}>{company.name}</Badge>}
+                                {profile.locationStr && <Badge tone="neutral" icon={MapPin}>{profile.locationStr}</Badge>}
+                                {profile.phoneNumber && <Badge tone="neutral" icon={Phone}>{profile.phoneNumber}</Badge>}
                             </div>
+                        </div>
+                    </CardBody>
+                </Card>
 
-                            <form onSubmit={handleSaveProfile} className="p-6 sm:p-8 space-y-6">
-                                {profileSuccess && (
-                                    <div className="flex items-center p-4 text-xs font-semibold text-emerald-800 bg-emerald-50 rounded-2xl border border-emerald-200 animate-in fade-in duration-200">
-                                        <CheckCircle2 size={16} className="mr-2 text-emerald-600 shrink-0" />
-                                        <span>{profileSuccess}</span>
-                                    </div>
-                                )}
+                <Card>
+                    <div className="border-b border-ink-200 bg-ink-50/70 p-3">
+                        <Tabs
+                            value={tab}
+                            onChange={setTab}
+                            items={[
+                                { value: 'profile', label: 'Your details', icon: User },
+                                { value: 'password', label: 'Security', icon: Lock }
+                            ]}
+                            className="bg-white"
+                        />
+                    </div>
 
-                                {/* PROFILE PICTURE BASE64 DATA CAPTURE UNIT */}
-                                <div className="flex flex-col sm:flex-row items-center gap-6 pb-6 border-b border-slate-100">
-                                    <div className="relative group shrink-0 cursor-pointer">
-                                        <div className="h-20 w-24 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-center overflow-hidden shadow-xs relative">
-                                            {formData.avatarUrl ? (
-                                                <img
-                                                    src={formData.avatarUrl}
-                                                    alt="Avatar Frame"
-                                                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                                                />
-                                            ) : (
-                                                <User size={28} className="text-slate-300" />
-                                            )}
-                                        </div>
-
-                                        <label
-                                            htmlFor="avatar-upload"
-                                            className="absolute inset-0 bg-slate-950/40 rounded-2xl flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity backdrop-blur-xs cursor-pointer"
-                                        >
-                                            <Camera size={16} className="text-white" />
-                                        </label>
-
-                                        <input
-                                            type="file"
-                                            id="avatar-upload"
-                                            accept="image/*"
-                                            className="hidden"
-                                            onChange={(e) => {
-                                                const file = e.target.files[0];
-                                                if (file) {
-                                                    if (file.size > 2 * 1024 * 1024) {
-                                                        alert("Please choose an image under 2MB.");
-                                                        return;
-                                                    }
-                                                    const reader = new FileReader();
-                                                    reader.onloadend = () => {
-                                                        setFormData({ ...formData, avatarUrl: reader.result });
-                                                    };
-                                                    reader.readAsDataURL(file);
-                                                }
-                                            }}
+                    <CardBody>
+                        {tab === 'profile' ? (
+                            <form onSubmit={saveProfile} className="space-y-6">
+                                <section className="space-y-4">
+                                    <h3 className="section-title"><User size={14} /> Who you are</h3>
+                                    <div className="grid gap-4 sm:grid-cols-2">
+                                        <TextField
+                                            label="Full name"
+                                            required
+                                            value={profile.name}
+                                            onChange={(v) => setProfile({ ...profile, name: v })}
+                                            placeholder="Jane Okonjo"
+                                        />
+                                        <TextField
+                                            label="Email address"
+                                            type="email"
+                                            value={profile.email}
+                                            locked
+                                            lockReason="Your email is your sign-in — a platform administrator changes it."
+                                            hint="This is what you sign in with."
                                         />
                                     </div>
+                                </section>
 
-                                    <div className="space-y-1 text-center sm:text-left">
-                                        <h4 className="text-sm font-medium text-slate-800">Photo</h4>
-                                        <p className="text-sm text-slate-500 max-w-sm leading-relaxed">
-                                            Click the photo to upload a JPEG, PNG, or WebP under 2MB.
-                                        </p>
-                                        {formData.avatarUrl && (
-                                            <button
+                                <hr className="divider" />
+
+                                <section className="space-y-4">
+                                    <h3 className="section-title"><Phone size={14} /> How to reach you</h3>
+                                    <div className="grid gap-4 sm:grid-cols-2">
+                                        <TextField
+                                            label="Phone number"
+                                            type="tel"
+                                            hint="Optional. Used if someone needs to reach you urgently."
+                                            value={profile.phoneNumber}
+                                            onChange={(v) => setProfile({ ...profile, phoneNumber: v })}
+                                            placeholder="+44 7700 900000"
+                                        />
+                                        <TextField
+                                            label="Where you're based"
+                                            hint="Optional. Helps colleagues know your working hours."
+                                            value={profile.locationStr}
+                                            onChange={(v) => setProfile({ ...profile, locationStr: v })}
+                                            placeholder="Manchester, UK"
+                                        />
+                                    </div>
+                                </section>
+
+                                <hr className="divider" />
+
+                                <section className="space-y-4">
+                                    <h3 className="section-title"><Camera size={14} /> Profile photo</h3>
+
+                                    <input
+                                        ref={fileInput}
+                                        type="file"
+                                        accept="image/*"
+                                        className="hidden"
+                                        onChange={pickAvatar}
+                                    />
+
+                                    <div className="flex flex-wrap items-center gap-3">
+                                        <Button type="button" variant="secondary" icon={Upload} onClick={() => fileInput.current?.click()}>
+                                            Choose a photo
+                                        </Button>
+                                        {profile.avatarUrl && (
+                                            <Button
                                                 type="button"
-                                                onClick={() => setFormData({ ...formData, avatarUrl: '' })}
-                                                className="text-[10px] font-black uppercase tracking-wider text-rose-600 bg-rose-50 border border-rose-200/60 px-2.5 py-1 rounded-lg transition-colors cursor-pointer mt-1"
+                                                variant="ghost"
+                                                icon={Trash2}
+                                                className="text-ink-500 hover:text-rose-600"
+                                                onClick={() => setProfile({ ...profile, avatarUrl: '' })}
                                             >
-                                                Remove photo
-                                            </button>
+                                                Remove
+                                            </Button>
                                         )}
                                     </div>
-                                </div>
 
-                                {/* INPUT CONTROLS DISTRIBUTION STRUCTURAL GRID */}
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700 flex items-center">
-                                            <User size={14} className="mr-1.5 text-slate-400" /> Full name
-                                        </label>
-                                        <input
-                                            type="text" required value={formData.name}
-                                            onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                                            className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                        />
-                                    </div>
-
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700 flex items-center">
-                                            <Mail size={14} className="mr-1.5 text-slate-400" /> Email
-                                        </label>
-                                        <input
-                                            type="email" required value={formData.email}
-                                            onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                                            className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                        />
-                                    </div>
-
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700 flex items-center">
-                                            <Phone size={14} className="mr-1.5 text-slate-400" /> Phone
-                                        </label>
-                                        <input
-                                            type="text" placeholder="+44 7700 900077" value={formData.phoneNumber}
-                                            onChange={(e) => setFormData({ ...formData, phoneNumber: e.target.value })}
-                                            className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                        />
-                                    </div>
-
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700 flex items-center">
-                                            <MapPin size={14} className="mr-1.5 text-slate-400" /> Location
-                                        </label>
-                                        <input
-                                            type="text" placeholder="London Corporate Hub, UK" value={formData.locationStr}
-                                            onChange={(e) => setFormData({ ...formData, locationStr: e.target.value })}
-                                            className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                        />
-                                    </div>
-                                </div>
-
-                                {/* TENANCY CONTAINER DESCRIPTIVE ANCHOR WRAPPER */}
-                                <div className="p-4 bg-indigo-50/40 rounded-2xl border border-indigo-100/80 flex items-start space-x-3.5">
-                                    <Building2 size={18} className="text-indigo-500 shrink-0 mt-0.5" />
-                                    <div className="space-y-0.5">
-                                        <p className="text-sm font-medium text-slate-900">Company · {userRole?.replaceAll('_', ' ')}</p>
-                                        <p className="text-sm text-slate-600 leading-relaxed">
-                                            This account belongs to <span className="font-medium text-slate-900">{parentCompany?.name || 'the platform'}</span>.
+                                    {isEmbedded(profile.avatarUrl) ? (
+                                        <p className="text-xs text-ink-500">
+                                            A photo is attached to your account. It is stored with your profile and
+                                            resized to {AVATAR_PX}×{AVATAR_PX} — choose another to replace it.
                                         </p>
-                                    </div>
-                                </div>
+                                    ) : (
+                                        <Field
+                                            label="Or link to an image"
+                                            hint="A public image URL. Leave blank to use your initials."
+                                        >
+                                            <input
+                                                type="url"
+                                                className="input"
+                                                value={profile.avatarUrl}
+                                                onChange={(e) => setProfile({ ...profile, avatarUrl: e.target.value })}
+                                                placeholder="https://example.com/you.jpg"
+                                            />
+                                        </Field>
+                                    )}
+                                </section>
 
-                                <div className="pt-4 border-t border-slate-100 flex justify-end">
-                                    <button
-                                        type="submit" disabled={savingProfile}
-                                        className="flex cursor-pointer items-center space-x-2 bg-slate-900 hover:bg-slate-800 text-white px-6 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-98 disabled:opacity-70"
-                                    >
-                                        {savingProfile ? (
-                                            <>
-                                                <BrandLoader size="xs" />
-                                                <span>Saving…</span>
-                                            </>
-                                        ) : (
-                                            <>
-                                                <Save size={12} />
-                                                <span>Save profile</span>
-                                            </>
-                                        )}
-                                    </button>
+                                <div className="flex justify-end border-t border-ink-200 pt-5">
+                                    <Button type="submit" variant="primary" icon={Save} loading={savingProfile}>
+                                        Save changes
+                                    </Button>
                                 </div>
                             </form>
-                        </div>
-                    )}
+                        ) : (
+                            <form onSubmit={changePassword} className="space-y-6">
+                                <section className="space-y-4">
+                                    <h3 className="section-title"><Lock size={14} /> Change your password</h3>
 
-                    {/* INTERACTIVE COMPONENT TAB 2: ACCESS KEY PASS ROTATION LOCK */}
-                    {activeTab === 'security' && (
-                        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden animate-in fade-in slide-in-from-bottom-3 duration-200">
-                            <div className="px-6 py-5 border-b border-slate-100 bg-slate-50/50">
-                                <h3 className="text-base font-semibold text-slate-950">Password</h3>
-                                <p className="text-sm text-slate-500 mt-1">Use a password you do not use on other sites.</p>
-                            </div>
-
-                            <form onSubmit={handleChangePassword} className="p-6 sm:p-8 space-y-5">
-                                {passwordSuccess && (
-                                    <div className="flex items-center p-4 text-xs font-semibold text-emerald-800 bg-emerald-50 rounded-2xl border border-emerald-200 animate-in fade-in duration-200">
-                                        <CheckCircle2 size={16} className="mr-2 text-emerald-600 shrink-0" />
-                                        <span>{passwordSuccess}</span>
-                                    </div>
-                                )}
-                                {passwordError && (
-                                    <div className="flex items-center p-4 text-xs font-semibold text-rose-800 bg-rose-50 rounded-2xl border border-rose-200 animate-in shake duration-300">
-                                        <AlertCircle size={16} className="mr-2 text-rose-600 shrink-0" />
-                                        <span>{passwordError}</span>
-                                    </div>
-                                )}
-
-                                <div className="space-y-4 max-w-md">
-                                    {/* Field Vector 1: Legacy Existing Key */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700">Current password</label>
-                                        <div className="relative group">
-                                            <Lock size={12} className="absolute left-3.5 top-3.5 text-slate-400 group-focus-within:text-slate-700 transition-colors" />
-                                            <input
-                                                type={showCurrent ? "text" : "password"} required
-                                                value={passwords.currentPassword}
-                                                onChange={(e) => setPasswords({ ...passwords, currentPassword: e.target.value })}
-                                                className="w-full pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-medium text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                                placeholder="••••••••••••"
-                                            />
-                                            <button type="button" onClick={() => setShowCurrent(!showCurrent)} className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer">
-                                                {showCurrent ? <EyeOff size={14} /> : <Eye size={14} />}
-                                            </button>
-                                        </div>
+                                    <div className="max-w-md">
+                                        <PasswordField
+                                            label="Current password"
+                                            value={passwords.currentPassword}
+                                            onChange={(v) => setPasswords({ ...passwords, currentPassword: v })}
+                                            visible={visible.current}
+                                            onToggle={() => setVisible((s) => ({ ...s, current: !s.current }))}
+                                            autoComplete="current-password"
+                                            required
+                                        />
                                     </div>
 
-                                    {/* Field Vector 2: New Allocation Variable */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700">New password</label>
-                                        <div className="relative group">
-                                            <Lock size={12} className="absolute left-3.5 top-3.5 text-slate-400 group-focus-within:text-slate-700 transition-colors" />
-                                            <input
-                                                type={showNew ? "text" : "password"} required
-                                                value={passwords.newPassword}
-                                                onChange={(e) => setPasswords({ ...passwords, newPassword: e.target.value })}
-                                                className="w-full pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-medium text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                                placeholder="••••••••••••"
-                                            />
-                                            <button type="button" onClick={() => setShowNew(!showNew)} className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer">
-                                                {showNew ? <EyeOff size={14} /> : <Eye size={14} />}
-                                            </button>
-                                        </div>
+                                    <div className="grid gap-4 sm:grid-cols-2">
+                                        <PasswordField
+                                            label="New password"
+                                            value={passwords.newPassword}
+                                            onChange={(v) => setPasswords({ ...passwords, newPassword: v })}
+                                            visible={visible.next}
+                                            onToggle={() => setVisible((s) => ({ ...s, next: !s.next }))}
+                                            autoComplete="new-password"
+                                            required
+                                        />
+                                        <PasswordField
+                                            label="Confirm new password"
+                                            value={passwords.confirmPassword}
+                                            onChange={(v) => setPasswords({ ...passwords, confirmPassword: v })}
+                                            visible={visible.confirm}
+                                            onToggle={() => setVisible((s) => ({ ...s, confirm: !s.confirm }))}
+                                            autoComplete="new-password"
+                                            error={
+                                                passwords.confirmPassword && !passwordsMatch
+                                                    ? 'These do not match.'
+                                                    : undefined
+                                            }
+                                            required
+                                        />
                                     </div>
 
-                                    {/* Field Vector 3: Validation Comparison Double-Check */}
-                                    <div className="space-y-1.5">
-                                        <label className="text-sm font-medium text-slate-700">Confirm new password</label>
-                                        <div className="relative group">
-                                            <Lock size={12} className="absolute left-3.5 top-3.5 text-slate-400 group-focus-within:text-slate-700 transition-colors" />
-                                            <input
-                                                type={showConfirm ? "text" : "password"} required
-                                                value={passwords.confirmPassword}
-                                                onChange={(e) => setPasswords({ ...passwords, confirmPassword: e.target.value })}
-                                                className="w-full pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-medium text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden shadow-2xs"
-                                                placeholder="••••••••••••"
-                                            />
-                                            <button type="button" onClick={() => setShowConfirm(!showConfirm)} className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer">
-                                                {showConfirm ? <EyeOff size={14} /> : <Eye size={14} />}
-                                            </button>
-                                        </div>
-                                    </div>
-                                </div>
+                                    {/* A live checklist beats a rejection after submit. The
+                                        first rule is the only one the backend enforces; the
+                                        other two are advice, and are labelled as such. */}
+                                    <ul className="grid gap-2 rounded-xl border border-ink-200 bg-ink-50 p-4 sm:grid-cols-3">
+                                        {PASSWORD_RULES.map((rule) => {
+                                            const met = rule.test(passwords.newPassword);
+                                            return (
+                                                <li
+                                                    key={rule.id}
+                                                    className={`flex items-center gap-2 text-xs ${met ? 'text-volt-700' : 'text-ink-500'}`}
+                                                >
+                                                    <span
+                                                        className={[
+                                                            'flex h-4 w-4 shrink-0 items-center justify-center rounded-full',
+                                                            met ? 'bg-volt-500 text-white' : 'bg-ink-200 text-ink-400'
+                                                        ].join(' ')}
+                                                    >
+                                                        {met ? <Check size={10} strokeWidth={3.5} /> : <X size={10} strokeWidth={3} />}
+                                                    </span>
+                                                    {rule.label}
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
 
-                                <div className="pt-4 border-t border-slate-100 flex justify-end mt-6">
-                                    <button
-                                        type="submit" disabled={changingPassword}
-                                        className="flex cursor-pointer items-center space-x-2 bg-slate-900 hover:bg-slate-800 text-white px-6 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-98 disabled:opacity-70"
-                                    >
-                                        {changingPassword ? (
-                                            <>
-                                                <BrandLoader size="xs" />
-                                                <span>Updating…</span>
-                                            </>
-                                        ) : (
-                                            <>
-                                                <Shield size={12} />
-                                                <span>Update password</span>
-                                            </>
-                                        )}
-                                    </button>
+                                    {passwordError && <Callout tone="danger" icon={Lock}>{passwordError}</Callout>}
+                                </section>
+
+                                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-ink-200 pt-5">
+                                    <p className="text-xs text-ink-500">
+                                        Changing your password does not sign you out of this session.
+                                    </p>
+                                    <Button type="submit" variant="primary" icon={Lock} loading={changingPassword}>
+                                        Change password
+                                    </Button>
                                 </div>
                             </form>
-                        </div>
-                    )}
+                        )}
+                    </CardBody>
+                </Card>
+            </SplitLayout>
+        </>
+    );
+}
 
-                </div>
-            </div>
-
+function SummaryRow({ icon: Icon, label, value }) {
+    return (
+        <div className="flex items-center justify-between gap-3">
+            <dt className="flex items-center gap-2 text-ink-500">
+                <Icon size={14} className="shrink-0 text-ink-400" />
+                {label}
+            </dt>
+            <dd className="min-w-0 truncate text-right font-medium text-ink-900">{value}</dd>
         </div>
+    );
+}
+
+function PasswordField({ label, value, onChange, visible, onToggle, hint, error, ...props }) {
+    return (
+        <Field label={label} hint={hint} error={error}>
+            <div className="relative">
+                <input
+                    type={visible ? 'text' : 'password'}
+                    className="input h-11 pr-10"
+                    value={value}
+                    onChange={(e) => onChange(e.target.value)}
+                    {...props}
+                />
+                <button
+                    type="button"
+                    onClick={onToggle}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer rounded p-1 text-ink-400 transition-colors hover:text-ink-700"
+                    aria-label={visible ? 'Hide password' : 'Show password'}
+                >
+                    {visible ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+            </div>
+        </Field>
     );
 }

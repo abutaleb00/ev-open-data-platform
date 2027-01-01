@@ -13,6 +13,9 @@ router.get('/', locationController.getAllLocations);
 // Intercept file fields array with a threshold cap of 5 files maximum per submission query
 router.post('/', upload.array('images', 5), locationController.createLocation);
 router.put('/:id', upload.array('images', 5), locationController.updateLocation);
+
+// Media-only upload, so adding a photo can't accidentally rewrite other fields.
+router.post('/:id/media', upload.array('images', 5), locationController.uploadLocationMedia);
 router.delete('/media/:mediaId', locationController.deleteLocationImage);
 router.delete('/:id', locationController.deleteLocation);
 

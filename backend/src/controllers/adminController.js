@@ -1,11 +1,8 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
+const prisma = require('../config/prisma');
 const { refreshRateLimitCache } = require('../middlewares/requestTracker');
-
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+const { getClientIp } = require('../core/http');
 
 // 1. Update Company Status (Activate / Suspend)
 exports.updateCompanyStatus = async (req, res) => {
@@ -113,6 +110,182 @@ exports.updateUserStatus = async (req, res) => {
     } catch (error) {
         console.error("Administrative user status mutation failed:", error);
         res.status(500).json({ success: false, message: "Failed to apply user state modification." });
+    }
+};
+
+// 2a. GET ONE USER, with the context an administrator actually needs to act on
+// them: who they belong to, whether they can currently sign in, when they last
+// did, and what they have been changing.
+exports.getUserById = async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10);
+        if (Number.isNaN(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+        }
+
+        const user = await prisma.user.findUnique({
+            where: { id },
+            select: {
+                id: true, email: true, name: true, phoneNumber: true, avatarUrl: true,
+                locationStr: true, role: true, isActivated: true, status: true,
+                createdAt: true, companyId: true,
+                company: {
+                    select: {
+                        id: true, name: true, status: true, contactEmail: true,
+                        operatorReferenceId: true,
+                        _count: { select: { locations: true, users: true } }
+                    }
+                }
+            }
+        });
+
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        const [recentActivity, totalActions, lastLogin] = await prisma.$transaction([
+            prisma.auditLog.findMany({
+                where: { userId: id },
+                orderBy: { timestamp: 'desc' },
+                take: 15,
+                select: { id: true, action: true, entity: true, entityId: true, details: true, ipAddress: true, timestamp: true }
+            }),
+            prisma.auditLog.count({ where: { userId: id } }),
+            prisma.auditLog.findFirst({
+                where: { userId: id, action: 'LOGIN' },
+                orderBy: { timestamp: 'desc' },
+                select: { timestamp: true, ipAddress: true }
+            })
+        ]);
+
+        // What the platform would actually do if this person tried to sign in -
+        // the answer depends on their own state AND their company's, so it is
+        // resolved here rather than left for the UI to infer.
+        let signInState = 'ok';
+        let signInReason = 'Can sign in normally.';
+
+        if (user.status !== 'ACTIVE') {
+            signInState = 'blocked';
+            signInReason = `Account is ${user.status.toLowerCase()} — sign-in is refused.`;
+        } else if (!user.isActivated) {
+            signInState = 'blocked';
+            signInReason = 'Email address has never been verified — sign-in is refused.';
+        } else if (user.role !== 'SUPER_ADMIN' && user.company && user.company.status !== 'ACTIVE') {
+            signInState = 'blocked';
+            signInReason = `Their operator is ${user.company.status.toLowerCase()}, so their session is refused on the next request.`;
+        }
+
+        return res.json({
+            success: true,
+            data: {
+                ...user,
+                signIn: { state: signInState, reason: signInReason },
+                lastLoginAt: lastLogin?.timestamp || null,
+                lastLoginIp: lastLogin?.ipAddress || null,
+                totalActions,
+                recentActivity
+            }
+        });
+    } catch (error) {
+        console.error('Administrative user fetch failed:', error);
+        return res.status(500).json({ success: false, message: 'Failed to fetch that user.' });
+    }
+};
+
+// 2b. RESET A USER'S PASSWORD (Super Admin Only)
+//
+// For the support case where someone is locked out: there is no self-service
+// forgot-password flow in this platform (see docs/ROADMAP.md), so an admin
+// setting a new one is the only recovery path.
+//
+// The new password is returned in the response exactly once so the admin can
+// pass it on, and is NEVER written to the audit trail - the trail records that
+// a reset happened, by whom, and for whom, and nothing else.
+exports.resetUserPassword = async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10);
+        const { newPassword } = req.body;
+        const adminId = req.user.id;
+
+        if (Number.isNaN(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+        }
+
+        const target = await prisma.user.findUnique({
+            where: { id },
+            select: { id: true, email: true, name: true, role: true, status: true }
+        });
+
+        if (!target) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        // Changing your own password must go through Account settings, which
+        // requires the current one. Otherwise a hijacked admin session could
+        // lock the real owner out without ever knowing their password.
+        if (target.id === adminId) {
+            return res.status(400).json({
+                success: false,
+                message: 'Use Account settings to change your own password - it asks for your current one.'
+            });
+        }
+
+        // Matches the existing protection on this screen: a Super Admin account
+        // cannot be altered by another administrator.
+        if (target.role === 'SUPER_ADMIN') {
+            return res.status(403).json({
+                success: false,
+                message: 'Super Admin accounts are protected and cannot have their password reset from here.'
+            });
+        }
+
+        // An admin may supply a password, or leave it out and get a generated
+        // one. Generated is the better default - it is long and random, and
+        // nobody is tempted to reuse a memorable one across accounts.
+        let password = typeof newPassword === 'string' ? newPassword.trim() : '';
+        const wasGenerated = password === '';
+
+        if (wasGenerated) {
+            // Ambiguous characters (O/0, l/1/I) are excluded so the value can be
+            // read aloud or copied by hand without transcription errors.
+            const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+            const bytes = crypto.randomBytes(20);
+            password = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+        } else if (password.length < 8) {
+            return res.status(400).json({ success: false, message: 'A password must be at least 8 characters.' });
+        }
+
+        const hashed = await bcrypt.hash(password, 10);
+
+        await prisma.user.update({
+            where: { id },
+            data: { password: hashed }
+        });
+
+        await prisma.auditLog.create({
+            data: {
+                action: 'UPDATE',
+                entity: 'USER_SECURITY',
+                entityId: id,
+                // Deliberately records no part of the password.
+                details: `Password reset for "${target.email}" by a platform administrator (${wasGenerated ? 'generated' : 'administrator-supplied'}).`,
+                ipAddress: getClientIp(req),
+                userId: adminId
+            }
+        });
+
+        return res.json({
+            success: true,
+            message: `Password reset for ${target.email}.`,
+            data: {
+                user: { id: target.id, email: target.email, name: target.name },
+                password,
+                wasGenerated
+            }
+        });
+    } catch (error) {
+        console.error('Administrative password reset failed:', error);
+        return res.status(500).json({ success: false, message: 'Failed to reset that password.' });
     }
 };
 

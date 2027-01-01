@@ -1,5 +1,4 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 
 // Prunes a company's Locations/ChargePoints/Connectors (and their Media) down to only
 // what a sync/ingest payload just referenced - EXCEPT any Connector that has real Session

@@ -1,20 +1,33 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const { touchCompany } = require('../utils/touchCompany');
+const { getClientIp, safeJsonParse } = require('../core/http');
+const { normalize: N } = require('../ocpi');
 
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+/**
+ * Validates an operator-entered EVSE ID against the eMI3 format OCPI requires
+ * ("GB*ABC*E12345" - letters, digits and * only). Rejecting here, with the
+ * corrected value in the message, is deliberate: silently rewriting the ID
+ * would desync it from whatever the operator's own OCPP backend calls the unit.
+ *
+ * @returns {null | { message: string, suggestion: string|null }}
+ */
+const validateEvseId = (hardwareId, location) => {
+    const raw = N.str(hardwareId);
+    if (!raw) return { message: 'A hardware ID is required.', suggestion: null };
 
-// Safe JSON parser helper
-const safeJsonParse = (str) => {
-    if (!str) return null;
-    try {
-        return JSON.parse(str);
-    } catch (_) {
-        return str;
-    }
+    const suggestion = N.evseId(raw, {
+        countryCode: location?.countryCode || 'GB',
+        partyId: location?.partyId || 'CEV'
+    });
+
+    if (suggestion && raw === suggestion) return null;
+
+    return {
+        message: suggestion
+            ? `"${raw}" is not a valid OCPI EVSE ID. It must look like GB*ABC*E12345 - no spaces or underscores. Suggested: ${suggestion}`
+            : `"${raw}" cannot be turned into a valid OCPI EVSE ID. Use the form GB*ABC*E12345.`,
+        suggestion
+    };
 };
 
 // 1. GET ALL CHARGE POINTS (Supports role boundary guards, 1:1 OCPI pass-through parsing, and child connectors)
@@ -36,6 +49,8 @@ exports.getAllChargePoints = async (req, res) => {
                         address: true,
                         city: true,
                         postcode: true,
+                        countryCode: true,
+                        partyId: true,
                         companyId: true,
                         company: { select: { id: true, name: true, operatorReferenceId: true } }
                     }
@@ -53,8 +68,15 @@ exports.getAllChargePoints = async (req, res) => {
             return {
                 id: cp.id,
                 hardwareId: cp.hardwareId,
+                // What the public feed actually publishes for this unit. When it
+                // differs from hardwareId, the stored ID isn't eMI3-legal and the
+                // portal flags it - see validateEvseId.
+                publishedEvseId: N.evseId(cp.hardwareId || cp.evseUid, {
+                    countryCode: cp.location?.countryCode,
+                    partyId: cp.location?.partyId
+                }),
                 evseUid: cp.evseUid || `evse_${cp.id}`,
-                status: cp.status || 'AVAILABLE',
+                status: cp.status || 'UNKNOWN',
                 floorLevel: cp.floorLevel || '',
                 physicalReference: cp.physicalReference || null,
                 isApproved: cp.isApproved,
@@ -103,6 +125,98 @@ exports.getAllChargePoints = async (req, res) => {
     }
 };
 
+// 1b. GET ONE CHARGE POINT
+// Backs the dedicated view/edit screens, so they fetch one record instead of
+// pulling the whole registry and filtering it client-side.
+exports.getChargePointById = async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10);
+        if (Number.isNaN(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid charge point ID.' });
+        }
+
+        const { role, companyId } = req.user;
+
+        const cp = await prisma.chargePoint.findUnique({
+            where: { id },
+            include: {
+                location: {
+                    select: {
+                        id: true, name: true, address: true, city: true, postcode: true,
+                        latitude: true, longitude: true, countryCode: true, partyId: true,
+                        companyId: true, isApproved: true, publish: true,
+                        company: { select: { id: true, name: true, operatorReferenceId: true } }
+                    }
+                },
+                media: { select: { id: true, url: true, type: true, category: true } },
+                connectors: { include: { tariff: { select: { id: true, name: true, pricePerKwh: true, currency: true } } } }
+            }
+        });
+
+        if (!cp) {
+            return res.status(404).json({ success: false, message: 'Charge point not found.' });
+        }
+
+        if (role !== 'SUPER_ADMIN' && cp.location.companyId !== parseInt(companyId, 10)) {
+            return res.status(403).json({ success: false, message: 'Forbidden: access denied.' });
+        }
+
+        return res.json({
+            success: true,
+            data: {
+                id: cp.id,
+                hardwareId: cp.hardwareId,
+                publishedEvseId: N.evseId(cp.hardwareId || cp.evseUid, {
+                    countryCode: cp.location?.countryCode,
+                    partyId: cp.location?.partyId
+                }),
+                evseUid: cp.evseUid,
+                status: cp.status,
+                capabilities: (cp.capabilities || '').split(',').map((v) => v.trim()).filter(Boolean),
+                parkingRestrictions: (cp.parkingRestrictions || '').split(',').map((v) => v.trim()).filter(Boolean),
+                floorLevel: cp.floorLevel || '',
+                physicalReference: cp.physicalReference || '',
+                directions: safeJsonParse(cp.directions),
+                images: N.imageList(safeJsonParse(cp.evseImages), 'CHARGER'),
+                media: cp.media || [],
+                evseLatitude: cp.evseLatitude,
+                evseLongitude: cp.evseLongitude,
+                isApproved: cp.isApproved,
+                rejectionNote: cp.rejectionNote,
+                createdAt: cp.createdAt,
+                updatedAt: cp.updatedAt,
+
+                locationId: cp.locationId,
+                location: cp.location,
+                companyName: cp.location?.company?.name || null,
+
+                connectors: (cp.connectors || []).map((conn) => ({
+                    id: conn.id,
+                    connectorUid: conn.connectorUid,
+                    standard: conn.standard,
+                    format: conn.format,
+                    powerType: conn.powerType,
+                    status: conn.status,
+                    maxVoltage: conn.voltage,
+                    maxAmperage: conn.amperage,
+                    maxElectricPower: N.maxElectricPower(conn.maxPowerKw, {
+                        voltage: N.maxVoltage(conn.voltage, conn.powerType),
+                        amperage: conn.amperage,
+                        powerType: conn.powerType
+                    }),
+                    storedMaxPowerKw: conn.maxPowerKw,
+                    termsAndConditions: conn.termsAndConditions,
+                    tariff: conn.tariff,
+                    tariffIds: safeJsonParse(conn.tariffIdsJson) || []
+                }))
+            }
+        });
+    } catch (error) {
+        console.error('Get charge point error:', error);
+        return res.status(500).json({ success: false, message: 'Failed to fetch that charge point.' });
+    }
+};
+
 // 2. CREATE A NEW CHARGE POINT
 exports.createChargePoint = async (req, res) => {
     try {
@@ -129,16 +243,29 @@ exports.createChargePoint = async (req, res) => {
             return res.status(403).json({ success: false, message: "Unauthorized: Target location belongs to a different network operator profile." });
         }
 
+        // Reject an EVSE ID the feed would have to rewrite, rather than storing
+        // one value and publishing another.
+        const idProblem = validateEvseId(hardwareId, targetLocation);
+        if (idProblem) {
+            return res.status(400).json({
+                success: false,
+                message: idProblem.message,
+                details: { field: 'hardwareId', suggestion: idProblem.suggestion }
+            });
+        }
+
         const chargePoint = await prisma.chargePoint.create({
             data: {
-                hardwareId,
+                hardwareId: N.str(hardwareId),
                 locationId: targetLocationId,
-                evseUid: evseUid || null,
-                status: status || 'AVAILABLE',
-                floorLevel: floorLevel || null,
-                physicalReference: physicalReference || null,
-                parkingRestrictions: Array.isArray(parkingRestrictions) ? parkingRestrictions.join(',') : parkingRestrictions || null,
-                capabilities: Array.isArray(capabilities) ? capabilities.join(',') : capabilities || 'REMOTE_START_STOP_CAPABLE',
+                evseUid: N.idStr(evseUid, 36),
+                // Coerced onto the OCPI vocabulary on the way in, so the portal
+                // and the feed can never show different statuses for one unit.
+                status: N.enumValue(status, 'EVSE_STATUS', 'UNKNOWN'),
+                floorLevel: N.str(floorLevel, 4),
+                physicalReference: N.idStr(physicalReference, 16),
+                parkingRestrictions: N.enumList(parkingRestrictions, 'PARKING_RESTRICTIONS').join(',') || null,
+                capabilities: N.enumList(capabilities, 'CAPABILITIES').join(',') || 'REMOTE_START_STOP_CAPABLE',
                 directions: typeof directions === 'object' ? JSON.stringify(directions) : directions || null,
                 evseLatitude: evseLatitude ? parseFloat(evseLatitude) : null,
                 evseLongitude: evseLongitude ? parseFloat(evseLongitude) : null,
@@ -193,17 +320,28 @@ exports.updateChargePoint = async (req, res) => {
             return res.status(403).json({ success: false, message: "Unauthorized access or modification attempt to this asset index." });
         }
 
+        if (hardwareId && hardwareId !== existingCP.hardwareId) {
+            const idProblem = validateEvseId(hardwareId, existingCP.location);
+            if (idProblem) {
+                return res.status(400).json({
+                    success: false,
+                    message: idProblem.message,
+                    details: { field: 'hardwareId', suggestion: idProblem.suggestion }
+                });
+            }
+        }
+
         const updateData = {
-            ...(hardwareId && { hardwareId }),
-            ...(evseUid !== undefined && { evseUid }),
+            ...(hardwareId && { hardwareId: N.str(hardwareId) }),
+            ...(evseUid !== undefined && { evseUid: N.idStr(evseUid, 36) }),
             ...(locationId && { locationId: parseInt(locationId, 10) }),
-            ...(status && { status }),
+            ...(status && { status: N.enumValue(status, 'EVSE_STATUS', 'UNKNOWN') }),
             // Moderation approval is a Super Admin-only decision - see createChargePoint.
             ...(isApproved !== undefined && role === 'SUPER_ADMIN' && { isApproved: Boolean(isApproved) }),
-            ...(floorLevel !== undefined && { floorLevel }),
-            ...(physicalReference !== undefined && { physicalReference }),
-            ...(parkingRestrictions !== undefined && { parkingRestrictions: Array.isArray(parkingRestrictions) ? parkingRestrictions.join(',') : parkingRestrictions }),
-            ...(capabilities !== undefined && { capabilities: Array.isArray(capabilities) ? capabilities.join(',') : capabilities }),
+            ...(floorLevel !== undefined && { floorLevel: N.str(floorLevel, 4) }),
+            ...(physicalReference !== undefined && { physicalReference: N.idStr(physicalReference, 16) }),
+            ...(parkingRestrictions !== undefined && { parkingRestrictions: N.enumList(parkingRestrictions, 'PARKING_RESTRICTIONS').join(',') }),
+            ...(capabilities !== undefined && { capabilities: N.enumList(capabilities, 'CAPABILITIES').join(',') }),
             ...(directions !== undefined && { directions: typeof directions === 'object' ? JSON.stringify(directions) : directions }),
             ...(evseLatitude !== undefined && { evseLatitude: parseFloat(evseLatitude) }),
             ...(evseLongitude !== undefined && { evseLongitude: parseFloat(evseLongitude) })

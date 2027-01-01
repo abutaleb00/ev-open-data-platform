@@ -1,13 +1,10 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const fs = require('fs');
 const path = require('path');
 const { touchCompany } = require('../utils/touchCompany');
-
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+const { getClientIp, safeJsonParse } = require('../core/http');
+const { IMAGE_CATEGORIES } = require('../ocpi/enums');
+const { imageType } = require('../ocpi/normalize');
 
 // Base origin to prefix uploaded file URLs with. Behind the production IIS/ARR reverse
 // proxy, req.get('host') resolves to the proxy's upstream target (127.0.0.1:5000), not
@@ -36,16 +33,6 @@ const purgePhysicalFile = (url) => {
         console.error(`Failed to unlink local server file trace for path [${url}]:`, err);
     }
     return false;
-};
-
-// Safe JSON parser helper
-const safeJsonParse = (str) => {
-    if (!str) return null;
-    try {
-        return JSON.parse(str);
-    } catch (_) {
-        return str;
-    }
 };
 
 // 1. GET ALL LOCATIONS (Supports Role-based filtering, Search, Status, and 1:1 OCPI Payload Parsing)
@@ -384,6 +371,75 @@ exports.updateLocation = async (req, res) => {
     } catch (error) {
         console.error("Update location error:", error);
         res.status(500).json({ success: false, message: "Failed to apply changes to target location." });
+    }
+};
+
+// 3b. UPLOAD SITE PHOTOS
+// Dedicated to media so the editor doesn't have to PUT the whole location
+// (and risk clobbering a field it didn't mean to touch) just to add a photo.
+// Stores the OCPI image *format* ("jpeg"), not the MIME type, and the
+// operator-chosen category rather than a hardcoded "ENTRANCE".
+exports.uploadLocationMedia = async (req, res) => {
+    try {
+        const locationId = parseInt(req.params.id, 10);
+        const { role, companyId: userCompanyId } = req.user;
+
+        if (Number.isNaN(locationId)) {
+            return res.status(400).json({ success: false, message: 'Invalid location ID.' });
+        }
+
+        const location = await prisma.location.findUnique({ where: { id: locationId } });
+        if (!location) {
+            return res.status(404).json({ success: false, message: 'Location not found.' });
+        }
+        if (role !== 'SUPER_ADMIN' && location.companyId !== userCompanyId) {
+            return res.status(403).json({ success: false, message: 'Forbidden: access denied.' });
+        }
+
+        if (!req.files || req.files.length === 0) {
+            return res.status(400).json({ success: false, message: 'No images were uploaded.' });
+        }
+
+        const category = IMAGE_CATEGORIES.includes(String(req.body.category || '').toUpperCase())
+            ? String(req.body.category).toUpperCase()
+            : 'LOCATION';
+
+        const base = getPublicUploadsBase(req);
+        const rows = req.files.map((file) => ({
+            url: `${base}/uploads/locations/${file.filename}`,
+            type: imageType(file.mimetype, file.filename),
+            category,
+            locationId
+        }));
+
+        await prisma.media.createMany({ data: rows });
+
+        await prisma.auditLog.create({
+            data: {
+                action: 'CREATE',
+                entity: 'LOCATION_MEDIA',
+                entityId: locationId,
+                details: `Uploaded ${rows.length} photo(s) to "${location.name}"`,
+                ipAddress: getClientIp(req),
+                userId: req.user.id
+            }
+        });
+
+        const media = await prisma.media.findMany({
+            where: { locationId },
+            select: { id: true, url: true, type: true, category: true }
+        });
+
+        await touchCompany(location.companyId);
+
+        return res.status(201).json({
+            success: true,
+            message: `${rows.length} photo${rows.length === 1 ? '' : 's'} uploaded.`,
+            data: media
+        });
+    } catch (error) {
+        console.error('Location media upload error:', error);
+        return res.status(500).json({ success: false, message: 'Failed to upload photos.' });
     }
 };
 

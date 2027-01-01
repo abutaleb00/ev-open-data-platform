@@ -1,125 +1,122 @@
-const rateLimit = require('express-rate-limit');
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+// Traffic logging and the DB-configurable rate limiter for the public feed.
+//
+// Two independent limiters exist in this app and must not be conflated:
+//   - the static globalRateLimiter in src/app.js (300 req / 15 min, all of /api)
+//   - feedRateLimiter here, which reads its max/window/enabled from SystemConfig
+//
+// Caveat carried over from before: the cache is per-process, so the limit is
+// per Node worker rather than global. That is still wrong under horizontal
+// scaling - see docs/GAP_ANALYSIS.md.
 
-// In-memory cache for rate limiter configuration
-let rateLimitCache = {
-    max: 100,
-    windowMs: 300 * 1000, // 300 seconds default
-    enabled: true,
-    lastFetched: 0
+const { rateLimit } = require('express-rate-limit');
+const prisma = require('../config/prisma');
+const { getClientIp } = require('../core/http');
+const { ocpiError, STATUS } = require('../ocpi/envelope');
+const { nowTimestamp } = require('../ocpi/normalize');
+
+const DEFAULTS = { max: 100, windowSeconds: 300, enabled: true };
+
+let config = { ...DEFAULTS };
+let activeLimiter = null;
+
+const clientIpOrLoopback = (req) => getClientIp(req) || '127.0.0.1';
+
+const operatorRefFromRequest = (req) => {
+    const fromPath = req.params?.operatorReferenceId;
+    if (fromPath) return String(fromPath);
+    const fromQuery = req.query?.operator_reference_id;
+    return fromQuery ? String(fromQuery) : null;
 };
 
-// Refresh configuration from Database
-const refreshRateLimitCache = async () => {
+const writeRequestLog = async (req, statusCode) => {
     try {
-        const config = await prisma.systemConfig.findFirst();
-        if (config) {
-            rateLimitCache = {
-                max: config.feedRateLimitMax || 100,
-                windowMs: (config.feedRateLimitWindow || 300) * 1000,
-                enabled: config.rateLimitingEnabled ?? true,
-                lastFetched: Date.now()
-            };
-        }
-    } catch (error) {
-        console.error("Failed to refresh rate limit cache:", error);
-    }
-};
-
-// Initial load on server startup
-refreshRateLimitCache();
-
-// Helper to extract clean IP address
-const getClientIp = (req) => {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (forwarded) {
-        return forwarded.split(',')[0].trim();
-    }
-    const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
-    return ip === '::1' ? '127.0.0.1' : ip;
-};
-
-// Dynamic Rate Limiter Middleware
-const feedRateLimiter = rateLimit({
-    windowMs: 300 * 1000,
-    max: () => rateLimitCache.max,
-
-    // Custom IP Key Generator for proxies and localhost ::1
-    keyGenerator: (req) => getClientIp(req),
-
-    // Disables internal express-rate-limit v7 custom keyGenerator IPv6 validation warning
-    validate: {
-        keyGeneratorIpFallback: false
-    },
-
-    skip: () => !rateLimitCache.enabled,
-
-    standardHeaders: true,
-    legacyHeaders: false,
-
-    handler: async (req, res, next, options) => {
-        const retryAfterSec = Math.ceil(options.windowMs / 1000);
-        const clientIp = getClientIp(req);
-
-        // Explicitly write the 429 Throttle Event to database
-        try {
-            await prisma.requestLog.create({
-                data: {
-                    ipAddress: clientIp || '127.0.0.1',
-                    endpoint: req.originalUrl || req.url,
-                    method: req.method,
-                    operatorReferenceId: req.params?.operatorReferenceId ? String(req.params.operatorReferenceId) : (req.query.operator_reference_id ? String(req.query.operator_reference_id) : null),
-                    statusCode: 429,
-                    userAgent: req.headers['user-agent'] || null
-                }
-            });
-        } catch (err) {
-            console.error("Failed to write 429 request log to DB:", err.message);
-        }
-
-        res.setHeader('Retry-After', retryAfterSec);
-
-        return res.status(429).json({
-            name: "TOO_MANY_REQUESTS",
-            message: `Rate limit exceeded. Maximum ${rateLimitCache.max} requests allowed per ${rateLimitCache.windowMs / 1000} second(s). Please wait ${retryAfterSec} seconds.`,
-            meta: {
-                max_allowed: rateLimitCache.max,
-                window_seconds: rateLimitCache.windowMs / 1000,
-                timestamp: new Date().toISOString()
+        await prisma.requestLog.create({
+            data: {
+                ipAddress: clientIpOrLoopback(req),
+                endpoint: req.originalUrl || req.url,
+                method: req.method,
+                operatorReferenceId: operatorRefFromRequest(req),
+                statusCode,
+                userAgent: req.headers['user-agent'] || null
             }
         });
+    } catch (error) {
+        console.error('[requestTracker] failed to write request log:', error.message);
     }
-});
+};
 
-// Express Request Logger Middleware (For Allowed 2xx / 4xx / 5xx Calls)
-const logApiRequest = async (req, res, next) => {
+/**
+ * express-rate-limit takes windowMs as a fixed value at construction time (only
+ * `limit` may be a function), so changing the window in SystemConfig used to
+ * have no effect while still being reported in the 429 body. The limiter is
+ * rebuilt instead whenever the window actually changes.
+ */
+const buildLimiter = (windowSeconds) =>
+    rateLimit({
+        windowMs: windowSeconds * 1000,
+        limit: () => config.max,
+        keyGenerator: clientIpOrLoopback,
+        // Our keyGenerator already normalises proxy/IPv6 forms.
+        validate: { keyGeneratorIpFallback: false },
+        skip: () => !config.enabled,
+        standardHeaders: true,
+        legacyHeaders: false,
+
+        // 429s are written here rather than by logApiRequest, which explicitly
+        // skips them - logging in both places would double-count every throttle.
+        handler: async (req, res, next, options) => {
+            const retryAfterSeconds = Math.ceil(options.windowMs / 1000);
+            await writeRequestLog(req, 429);
+
+            res.setHeader('Retry-After', retryAfterSeconds);
+            res.setHeader('X-RateLimit-Reset-After', retryAfterSeconds);
+
+            return ocpiError(
+                res,
+                STATUS.CLIENT_ERROR,
+                `Rate limit exceeded: ${config.max} requests per ${retryAfterSeconds}s. Retry after ${retryAfterSeconds}s.`,
+                { httpStatus: 429 }
+            );
+        }
+    });
+
+activeLimiter = buildLimiter(DEFAULTS.windowSeconds);
+
+/**
+ * Re-reads SystemConfig into the in-memory cache. Called on boot and whenever
+ * adminController.updateRateLimitConfig changes the stored values.
+ */
+const refreshRateLimitCache = async () => {
     try {
-        const ipAddress = getClientIp(req);
+        const stored = await prisma.systemConfig.findFirst();
+        if (!stored) return;
 
-        res.on('finish', async () => {
-            // Skip logging here if the status code was 429 (already logged inside the rate-limit handler)
-            if (res.statusCode === 429) return;
+        const next = {
+            max: stored.feedRateLimitMax || DEFAULTS.max,
+            windowSeconds: stored.feedRateLimitWindow || DEFAULTS.windowSeconds,
+            enabled: stored.rateLimitingEnabled ?? DEFAULTS.enabled
+        };
 
-            try {
-                await prisma.requestLog.create({
-                    data: {
-                        ipAddress: ipAddress || '127.0.0.1',
-                        endpoint: req.originalUrl || req.url,
-                        method: req.method,
-                        operatorReferenceId: req.params?.operatorReferenceId ? String(req.params.operatorReferenceId) : (req.query.operator_reference_id ? String(req.query.operator_reference_id) : null),
-                        statusCode: res.statusCode,
-                        userAgent: req.headers['user-agent'] || null
-                    }
-                });
-            } catch (_) { }
-        });
-    } catch (_) { }
+        const windowChanged = next.windowSeconds !== config.windowSeconds;
+        config = { ...next, lastFetched: nowTimestamp() };
+        if (windowChanged) activeLimiter = buildLimiter(next.windowSeconds);
+    } catch (error) {
+        console.error('[requestTracker] failed to refresh rate limit cache:', error.message);
+    }
+};
+
+/** Delegates to whichever limiter instance is current. */
+const feedRateLimiter = (req, res, next) => activeLimiter(req, res, next);
+
+/** Records every non-429 response against the public feed. */
+const logApiRequest = (req, res, next) => {
+    res.on('finish', () => {
+        if (res.statusCode === 429) return;
+        void writeRequestLog(req, res.statusCode);
+    });
     next();
 };
 
-module.exports = {
-    feedRateLimiter,
-    logApiRequest,
-    refreshRateLimitCache
-};
+const getRateLimitConfig = () => ({ ...config });
+
+module.exports = { feedRateLimiter, logApiRequest, refreshRateLimitCache, getRateLimitConfig };

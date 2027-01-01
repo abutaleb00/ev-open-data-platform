@@ -1,257 +1,302 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
+import {
+    Activity, BarChart3, Building2, CheckCircle2, Clock, MapPin, Plug,
+    PoundSterling, RefreshCw, ShieldCheck, Zap
+} from 'lucide-react';
+
 import api from '@/lib/axios';
 import { useAuthStore } from '@/store/authStore';
+import { ocpiLabel } from '@/lib/ocpi';
+import { CATEGORICAL, STATUS } from '@/lib/chartPalette';
 import {
-    Activity, Zap, MapPin, Building2,
-    CheckCircle2, AlertTriangle, XCircle, Clock, ShieldCheck, ArrowUpRight,
-    Hourglass, Compass
-} from 'lucide-react';
+    Badge, Button, Callout, Card, CardBody, CardHeader, EmptyState, LoadingBlock,
+    PageHeader, Panel, SelectField, StatGrid, StatTile, useToast, toastApiError
+} from '@/components/ui';
+
+/**
+ * Colour per EVSE status. These are state, not series, so they come from the
+ * reserved status palette rather than the categorical one - and each is always
+ * paired with its label, never colour alone.
+ */
+const STATUS_COLOURS = {
+    AVAILABLE: STATUS.good,
+    CHARGING: CATEGORICAL[0],
+    RESERVED: CATEGORICAL[2],
+    PLANNED: CATEGORICAL[2],
+    BLOCKED: STATUS.warning,
+    INOPERATIVE: STATUS.serious,
+    OUTOFORDER: STATUS.critical,
+    REMOVED: '#94a1b2',
+    UNKNOWN: '#94a1b2'
+};
 
 export default function AnalyticsPage() {
     const { user } = useAuthStore();
+    const toast = useToast();
+    const isSuperAdmin = user?.role === 'SUPER_ADMIN';
+
     const [stats, setStats] = useState(null);
+    const [companies, setCompanies] = useState([]);
+    const [operatorFilter, setOperatorFilter] = useState('');
     const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+
+    const load = useCallback(async () => {
+        try {
+            const url = operatorFilter
+                ? `/analytics/overview?filterCompanyId=${operatorFilter}`
+                : '/analytics/overview';
+            const response = await api.get(url);
+            if (response.data?.success) setStats(response.data.data);
+        } catch (error) {
+            toastApiError(toast, error, 'Could not load analytics.');
+        } finally {
+            setLoading(false);
+            setRefreshing(false);
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [operatorFilter]);
+
+    useEffect(() => { if (user) load(); }, [user, load]);
 
     useEffect(() => {
-        const fetchAnalytics = async () => {
-            try {
-                const response = await api.get('/analytics/overview');
-                if (response.data.success) {
-                    setStats(response.data.data);
-                }
-            } catch (error) {
-                console.error("Failed to fetch analytics data vectors", error);
-            } finally {
-                setLoading(false);
-            }
-        };
+        if (!isSuperAdmin) return;
+        api.get('/companies')
+            .then((res) => { if (res.data?.success) setCompanies(res.data.data); })
+            .catch(() => setCompanies([]));
+    }, [isSuperAdmin]);
 
-        if (user) fetchAnalytics();
-    }, [user]);
+    if (loading) return <LoadingBlock label="Loading analytics" sublabel="Counting infrastructure and checking its state." />;
+    if (!stats) return null;
 
-    if (loading) {
-        return (
-            <div className="flex flex-col items-center justify-center h-[70vh] text-slate-400 bg-slate-50/50 rounded-3xl border border-dashed border-slate-200 m-6 select-none">
-                <div className="relative flex items-center justify-center mb-4">
-                    <div className="absolute w-12 h-12 bg-purple-50 rounded-full animate-ping opacity-75" />
-                    <Activity size={28} className="text-purple-600 animate-pulse relative z-10" />
-                </div>
-                <p className="text-xs font-black text-slate-400 uppercase tracking-widest animate-pulse">Synchronizing Asset Intelligence Metrics...</p>
-            </div>
-        );
-    }
+    const { metrics, health, approvals, pricing } = stats;
+    const liveTotal = health.liveTotal || 0;
 
-    // --- DESTRUCTURING PATHS MATCHING YOUR LIVE UPDATED API ---
-    const metrics = stats?.metrics || { companies: 0, locations: 0, chargePoints: 0 };
-    const health = stats?.health || {
-        AVAILABLE: 0, OCCUPIED: 0, CHARGING: 0, RESERVED: 0,
-        FAULTED: 0, OUT_OF_SERVICE: 0, PLANNED: 0, OPERATIONAL: 0
-    };
-    const approvals = stats?.approvals || { 
-        locations: { total: 0, approved: 0, pending: 0 }, 
-        chargePoints: { total: 0, approved: 0, pending: 0 } 
-    };
+    const allStatuses = Object.entries(health.byStatus || {});
+    const statusRows = allStatuses
+        .filter(([, count]) => count > 0)
+        .sort((a, b) => b[1] - a[1]);
+    // Listed explicitly rather than simply omitted: "no units are OUTOFORDER" is
+    // a different statement from "we didn't look", and on a small network the
+    // bars alone can't tell the two apart.
+    const absentStatuses = allStatuses.filter(([, count]) => count === 0).map(([status]) => status);
 
-    // Safely parse absolute hardware totals to avoid divide-by-zero layout warnings
-    const totalHardware = metrics.chargePoints || 0;
-
-    const getPercent = (value) => {
-        if (!value || totalHardware === 0) return 0;
-        return Math.round((value / totalHardware) * 100);
-    };
+    const percentOfLive = (count) => (liveTotal > 0 ? Math.round((count / liveTotal) * 100) : 0);
 
     return (
-        <div className="space-y-8 p-4 sm:p-6 max-w-7xl mx-auto bg-slate-50/30 min-h-screen select-none animate-in fade-in duration-300">
+        <>
+            <PageHeader
+                title="Analytics"
+                description="How much infrastructure exists, what state it is in, and how much of it has reached the public feed."
+                icon={BarChart3}
+                meta={<Badge tone="success" dot>Live</Badge>}
+                actions={
+                    <>
+                        {isSuperAdmin && companies.length > 0 && (
+                            <SelectField
+                                className="w-56"
+                                value={operatorFilter}
+                                onChange={(v) => setOperatorFilter(v || '')}
+                                options={companies.map((c) => ({ value: String(c.id), label: c.name }))}
+                                placeholder="All operators"
+                            />
+                        )}
+                        <Button variant="primary" icon={RefreshCw} loading={refreshing} onClick={() => { setRefreshing(true); load(); }}>
+                            Refresh
+                        </Button>
+                    </>
+                }
+            />
 
-            {/* 1. PREMIUM HEADER NODE CONTAINER */}
-            <div className="flex flex-col md:flex-row md:items-center md:justify-between border-b border-slate-200 pb-6 gap-4">
-                <div className="space-y-1">
-                    <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900 text-xs font-medium text-white mb-1">
-                        <span className="w-1.5 h-1.5 bg-emerald-400 rounded-full animate-pulse" /> Live
-                    </div>
-                    <h2 className="text-2xl sm:text-3xl font-semibold text-slate-950 tracking-tight">Analytics</h2>
-                    <p className="text-sm text-slate-500">How the network is being used.</p>
-                </div>
-                <div className="flex items-center gap-3 bg-white p-3 rounded-2xl border border-slate-200 shadow-2xs self-start md:self-auto">
-                    <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center font-black text-xs text-slate-700 uppercase">
-                        {user?.role?.charAt(0) || 'O'}
-                    </div>
-                    <div>
-                        <p className="text-xs text-slate-500">Signed in as</p>
-                        <p className="text-sm font-medium text-slate-800">{user?.role?.replaceAll('_', ' ') || 'Operator'}</p>
-                    </div>
-                </div>
-            </div>
+            <div className="space-y-5">
+                {/* Pricing is a compliance figure, so it shows for every role - a
+                    Super Admin needs it as much as a host does. Five tiles on a
+                    five-column grid rather than a ragged wrap off a four. */}
+                <StatGrid columns={isSuperAdmin ? 5 : 4}>
+                    {isSuperAdmin && (
+                        <StatTile label="Operators" value={metrics.companies} icon={Building2} tone="brand" />
+                    )}
+                    <StatTile label="Sites" value={metrics.locations} icon={MapPin} tone="info" />
+                    <StatTile label="Charge points" value={metrics.chargePoints} icon={Zap} tone="neutral" />
+                    <StatTile label="Connectors" value={metrics.connectors} icon={Plug} tone="neutral" />
+                    <StatTile
+                        label="Connectors with a price"
+                        value={`${pricing.priced}/${pricing.connectors}`}
+                        icon={PoundSterling}
+                        tone={pricing.unpriced === 0 ? 'success' : 'warning'}
+                        hint="required by the PCPR 2023"
+                    />
+                </StatGrid>
 
-            {/* 2. CORE SYSTEM DENSITY SUMMARY BLOCKS */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                {user?.role === 'SUPER_ADMIN' && (
-                    <div className="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-2xs relative overflow-hidden group hover:border-purple-300 transition-all duration-300">
-                        <div className="absolute top-0 right-0 w-24 h-24 bg-purple-50/40 rounded-full -mr-6 -mt-6 transition-transform group-hover:scale-110 duration-500" />
-                        <div className="flex justify-between items-start mb-4 relative z-10">
-                            <div className="p-2.5 bg-purple-50 text-purple-600 rounded-xl border border-purple-100/40 shadow-3xs"><Building2 size={20} /></div>
-                            <span className="text-slate-300 group-hover:text-purple-400 transition-colors"><ArrowUpRight size={16} /></span>
-                        </div>
-                        <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider relative z-10">Registered Operators</p>
-                        <h4 className="text-3xl font-black text-slate-900 tracking-tight mt-1 relative z-10">{metrics.companies}</h4>
-                    </div>
+                {pricing.unpriced > 0 && (
+                    <Callout
+                        tone="warning"
+                        icon={PoundSterling}
+                        title={`${pricing.unpriced} connector${pricing.unpriced === 1 ? '' : 's'} publish no price`}
+                        action={
+                            <Link prefetch={false} href="/connectors" className="btn btn-secondary btn-sm">
+                                Attach tariffs
+                            </Link>
+                        }
+                    >
+                        The Public Charge Point Regulations 2023 treat pricing as reference data you have to publish.
+                    </Callout>
                 )}
 
-                <div className="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-2xs relative overflow-hidden group hover:border-blue-300 transition-all duration-300">
-                    <div className="absolute top-0 right-0 w-24 h-24 bg-blue-50/40 rounded-full -mr-6 -mt-6 transition-transform group-hover:scale-110 duration-500" />
-                    <div className="flex justify-between items-start mb-4 relative z-10">
-                        <div className="p-2.5 bg-blue-50 text-blue-600 rounded-xl border border-blue-100/40 shadow-3xs"><MapPin size={20} /></div>
-                        <span className="text-slate-300 group-hover:text-blue-400 transition-colors"><ArrowUpRight size={16} /></span>
-                    </div>
-                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider relative z-10">Active Host Locations</p>
-                    <h4 className="text-3xl font-black text-slate-900 tracking-tight mt-1 relative z-10">{metrics.locations}</h4>
-                </div>
+                {/* items-start, or the status card stretches to match the taller
+                    column beside it and leaves a panel of dead white space under
+                    a single bar. */}
+                <div className="grid items-start gap-5 lg:grid-cols-12">
+                    <Card className="lg:col-span-7">
+                        <CardHeader
+                            title="What state the network is in"
+                            subtitle={`${liveTotal} charge point${liveTotal === 1 ? '' : 's'} currently reaching the public feed.`}
+                            icon={Activity}
+                        />
+                        <CardBody>
+                            {statusRows.length === 0 ? (
+                                <EmptyState
+                                    icon={Activity}
+                                    title="Nothing is live yet"
+                                    description="Charge points appear here once their site is approved and published."
+                                />
+                            ) : (
+                                <div className="space-y-3">
+                                    {statusRows.map(([status, count]) => (
+                                        <div key={status}>
+                                            <div className="mb-1.5 flex items-center justify-between gap-2">
+                                                <span className="flex items-center gap-2 text-sm text-ink-700">
+                                                    <span
+                                                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                                        style={{ background: STATUS_COLOURS[status] || '#94a1b2' }}
+                                                    />
+                                                    {ocpiLabel(status)}
+                                                </span>
+                                                <span className="text-sm tabular-nums text-ink-600">
+                                                    {count}
+                                                    <span className="ml-1.5 text-xs text-ink-400">{percentOfLive(count)}%</span>
+                                                </span>
+                                            </div>
+                                            <div className="h-2 overflow-hidden rounded-full bg-ink-100">
+                                                <div
+                                                    className="h-full rounded-full transition-all duration-500"
+                                                    style={{
+                                                        width: `${percentOfLive(count)}%`,
+                                                        background: STATUS_COLOURS[status] || '#94a1b2'
+                                                    }}
+                                                />
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
 
-                <div className="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-2xs relative overflow-hidden group hover:border-amber-300 transition-all duration-300 sm:col-span-2 lg:col-span-1">
-                    <div className="absolute top-0 right-0 w-24 h-24 bg-amber-50/40 rounded-full -mr-6 -mt-6 transition-transform group-hover:scale-110 duration-500" />
-                    <div className="flex justify-between items-start mb-4 relative z-10">
-                        <div className="p-2.5 bg-amber-50 text-amber-600 rounded-xl border border-amber-100/40 shadow-3xs"><Zap size={20} /></div>
-                        <span className="text-slate-300 group-hover:text-amber-400 transition-colors"><ArrowUpRight size={16} /></span>
-                    </div>
-                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider relative z-10">Hardware Terminals Deployed</p>
-                    <h4 className="text-3xl font-black text-slate-900 tracking-tight mt-1 relative z-10">{totalHardware}</h4>
-                </div>
-            </div>
+                            {statusRows.length > 0 && absentStatuses.length > 0 && (
+                                <div className="mt-5 border-t border-ink-100 pt-4">
+                                    <p className="mb-2 text-xs font-semibold text-ink-500">
+                                        No units currently report
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {absentStatuses.map((status) => (
+                                            <span
+                                                key={status}
+                                                className="inline-flex items-center gap-1.5 rounded-md border border-ink-200 bg-ink-50 px-2 py-1 text-[11px] text-ink-500"
+                                            >
+                                                <span
+                                                    className="h-1.5 w-1.5 shrink-0 rounded-full opacity-40"
+                                                    style={{ background: STATUS_COLOURS[status] || '#94a1b2' }}
+                                                />
+                                                {ocpiLabel(status)}
+                                            </span>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
 
-            {/* 3. DIAGNOSTICS LOG MATRIX & PIPELINE INTERCEPT MAP SPLIT */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                            {health.notPublished > 0 && (
+                                <Callout tone="neutral" icon={Clock} className="mt-5" title={`${health.notPublished} not on the feed`}>
+                                    These are either awaiting approval or have publishing switched off, so they have no
+                                    public state. They are counted separately rather than folded in above.
+                                </Callout>
+                            )}
+                        </CardBody>
+                    </Card>
 
-                {/* TRACKING COLUMNS DISPATCH DECK */}
-                <div className="bg-white p-6 rounded-2xl border border-slate-200/60 shadow-xs lg:col-span-7 space-y-5">
-                    <div>
-                        <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
-                            <Activity size={16} className="text-indigo-600" /> Terminal Operational Diagnostics
-                        </h3>
-                        <p className="text-[11px] text-slate-400 font-semibold mt-0.5">Live breakdown of individual node status indicators across the active grid configuration.</p>
-                    </div>
-
-                    <div className="space-y-4">
-                        {/* Status Module Metric: AVAILABLE */}
-                        <div className="bg-slate-50/60 p-4 rounded-xl border border-slate-100/70 hover:bg-slate-50 transition-colors">
-                            <div className="flex justify-between text-xs font-black mb-2 uppercase tracking-wider">
-                                <span className="flex items-center text-emerald-600"><ShieldCheck size={14} className="mr-1.5" /> Available for Use</span>
-                                <span className="text-slate-700">{health.AVAILABLE || 0} Nodes <span className="text-slate-400 font-medium">({getPercent(health.AVAILABLE)}%)</span></span>
-                            </div>
-                            <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                                <div className="bg-emerald-500 h-full rounded-full transition-all duration-500" style={{ width: `${getPercent(health.AVAILABLE)}%` }} />
-                            </div>
-                        </div>
-
-                        {/* Status Module Metric: CHARGING / OCCUPIED */}
-                        <div className="bg-slate-50/60 p-4 rounded-xl border border-slate-100/70 hover:bg-slate-50 transition-colors">
-                            <div className="flex justify-between text-xs font-black mb-2 uppercase tracking-wider">
-                                <span className="flex items-center text-indigo-600"><Activity size={14} className="mr-1.5" /> Charging / Occupied</span>
-                                <span className="text-slate-700">{(health.OCCUPIED || 0) + (health.CHARGING || 0) + (health.OPERATIONAL || 0)} Nodes <span className="text-slate-400 font-medium">({getPercent((health.OCCUPIED || 0) + (health.CHARGING || 0) + (health.OPERATIONAL || 0))}%)</span></span>
-                            </div>
-                            <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                                <div className="bg-indigo-500 h-full rounded-full transition-all duration-500" style={{ width: `${getPercent((health.OCCUPIED || 0) + (health.CHARGING || 0) + (health.OPERATIONAL || 0))}%` }} />
-                            </div>
-                        </div>
-
-                        {/* Status Module Metric: RESERVED */}
-                        <div className="bg-slate-50/60 p-4 rounded-xl border border-slate-100/70 hover:bg-slate-50 transition-colors">
-                            <div className="flex justify-between text-xs font-black mb-2 uppercase tracking-wider">
-                                <span className="flex items-center text-blue-600"><Compass size={14} className="mr-1.5" /> Booked / Reserved</span>
-                                <span className="text-slate-700">{health.RESERVED || 0} Nodes <span className="text-slate-400 font-medium">({getPercent(health.RESERVED)}%)</span></span>
-                            </div>
-                            <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                                <div className="bg-blue-500 h-full rounded-full transition-all duration-500" style={{ width: `${getPercent(health.RESERVED)}%` }} />
-                            </div>
-                        </div>
-
-                        {/* Status Module Metric: PLANNED */}
-                        <div className="bg-slate-50/60 p-4 rounded-xl border border-slate-100/70 hover:bg-slate-50 transition-colors border-l-2 border-l-sky-500">
-                            <div className="flex justify-between text-xs font-black mb-2 uppercase tracking-wider">
-                                <span className="flex items-center text-sky-600"><Clock size={14} className="mr-1.5" /> Scheduled / Pending Approval</span>
-                                <span className="text-slate-700">{health.PLANNED || 0} Nodes <span className="text-slate-400 font-medium">({getPercent(health.PLANNED)}%)</span></span>
-                            </div>
-                            <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                                <div className="bg-sky-500 h-full rounded-full transition-all duration-500" style={{ width: `${getPercent(health.PLANNED)}%` }} />
-                            </div>
-                        </div>
-
-                        {/* Status Module Metric: FAULTED / OUT OF SERVICE */}
-                        <div className="bg-slate-50/60 p-4 rounded-xl border border-slate-100/70 hover:bg-slate-50 transition-colors">
-                            <div className="flex justify-between text-xs font-black mb-2 uppercase tracking-wider">
-                                <span className="flex items-center text-rose-600"><XCircle size={14} className="mr-1.5" /> Disconnected / Faulted</span>
-                                <span className="text-slate-700">{(health.FAULTED || 0) + (health.OUT_OF_SERVICE || 0)} Nodes <span className="text-slate-400 font-medium">({getPercent((health.FAULTED || 0) + (health.OUT_OF_SERVICE || 0))}%)</span></span>
-                            </div>
-                            <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                                <div className="bg-rose-500 h-full rounded-full transition-all duration-500" style={{ width: `${getPercent((health.FAULTED || 0) + (health.OUT_OF_SERVICE || 0))}%` }} />
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                {/* ADVANCED REVIEWS PIPELINE MODERATION DECK */}
-                <div className="bg-slate-900 text-white p-6 rounded-2xl border border-slate-800 shadow-md lg:col-span-5 flex flex-col justify-between relative overflow-hidden min-h-[420px]">
-                    <div className="absolute top-0 right-0 w-64 h-64 bg-slate-800/40 rounded-full -mr-20 -mt-20 blur-2xl pointer-events-none" />
-
-                    <div className="relative z-10 space-y-1">
-                        <h3 className="text-xs font-black uppercase tracking-wider flex items-center gap-2 text-slate-100">
-                            <ShieldCheck size={16} className="text-purple-400" /> Registry Moderation Guard
-                        </h3>
-                        <p className="text-[11px] text-slate-400 font-medium leading-relaxed">
-                            Asset approval pipelines confirm corporate resource items meet absolute technical schema constraints before broadcasting vectors out onto public data logs.
-                        </p>
-                    </div>
-
-                    <div className="space-y-4 my-6 relative z-10">
-                        {/* Registry Node Card: Locations */}
-                        <div className="bg-slate-800/50 p-4 rounded-xl border border-slate-700/60">
-                            <div className="flex justify-between items-center mb-1">
-                                <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider">Site Approvals Matrix</p>
-                                <span className={`text-[9px] font-black px-2 py-0.5 rounded border ${approvals.locations?.pending > 0 ? 'bg-amber-500/20 text-amber-300 border-amber-500/30 animate-pulse' : 'bg-slate-700 text-slate-400 border-transparent'}`}>
-                                    {approvals.locations?.pending || 0} Queued
-                                </span>
-                            </div>
-                            <div className="flex items-end space-x-1.5">
-                                <span className="text-3xl font-black text-white tracking-tight">{approvals.locations?.approved || 0}</span>
-                                <span className="text-xs font-bold text-slate-500 mb-1">/ {approvals.locations?.total || 0} Total Sites</span>
-                            </div>
-                            <div className="mt-2.5 w-full bg-slate-700 h-1 rounded-full overflow-hidden">
-                                <div 
-                                    className="bg-purple-500 h-full rounded-full transition-all duration-500" 
-                                    style={{ width: `${(approvals.locations?.approved / (approvals.locations?.total || 1)) * 100}%` }}
+                    <div className="space-y-5 lg:col-span-5">
+                        <Panel title="Moderation" subtitle="How much has cleared approval." icon={ShieldCheck}>
+                            <div className="space-y-4">
+                                <ApprovalBar
+                                    label="Sites"
+                                    approved={approvals.locations.approved}
+                                    total={approvals.locations.total}
+                                    pending={approvals.locations.pending}
+                                />
+                                <ApprovalBar
+                                    label="Charge points"
+                                    approved={approvals.chargePoints.approved}
+                                    total={approvals.chargePoints.total}
+                                    pending={approvals.chargePoints.pending}
                                 />
                             </div>
-                        </div>
 
-                        {/* Registry Node Card: Hardware */}
-                        <div className="bg-slate-800/50 p-4 rounded-xl border border-slate-700/60">
-                            <div className="flex justify-between items-center mb-1">
-                                <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider">Terminal Approvals Matrix</p>
-                                <span className={`text-[9px] font-black px-2 py-0.5 rounded border ${approvals.chargePoints?.pending > 0 ? 'bg-amber-500/20 text-amber-300 border-amber-500/30 animate-pulse' : 'bg-slate-700 text-slate-400 border-transparent'}`}>
-                                    {approvals.chargePoints?.pending || 0} Queued
-                                </span>
-                            </div>
-                            <div className="flex items-end space-x-1.5">
-                                <span className="text-3xl font-black text-white tracking-tight">{approvals.chargePoints?.approved || 0}</span>
-                                <span className="text-xs font-bold text-slate-500 mb-1">/ {approvals.chargePoints?.total || 0} Total Units</span>
-                            </div>
-                            <div className="mt-2.5 w-full bg-slate-700 h-1 rounded-full overflow-hidden">
-                                <div 
-                                    className="bg-purple-500 h-full rounded-full transition-all duration-500" 
-                                    style={{ width: `${(approvals.chargePoints?.approved / (approvals.chargePoints?.total || 1)) * 100}%` }}
+                            {(approvals.locations.pending > 0 || approvals.chargePoints.pending > 0) && isSuperAdmin && (
+                                <Link prefetch={false} href="/super-admin/approvals" className="mt-4 inline-block link text-xs">
+                                    Review the approvals queue
+                                </Link>
+                            )}
+                        </Panel>
+
+                        <Panel title="Reaching the public" subtitle="Approved is not the same as published." icon={CheckCircle2}>
+                            <dl className="space-y-2.5 text-sm">
+                                <Row label="Sites approved" value={approvals.locations.approved} />
+                                <Row label="Sites published" value={approvals.locations.published} />
+                                <Row
+                                    label="Approved but not published"
+                                    value={approvals.locations.approved - approvals.locations.published}
+                                    muted
                                 />
-                            </div>
-                        </div>
-                    </div>
-
-                    <div className="pt-3 border-t border-slate-800 text-[10px] text-slate-500 font-bold uppercase tracking-wider relative z-10 flex justify-between items-center">
-                        <span className="flex items-center gap-1"><Hourglass size={10} className="text-purple-400 animate-spin" /> Stream Sync Active</span>
-                        <span className="text-slate-400">Secure Cluster Connection</span>
+                            </dl>
+                            <Link prefetch={false} href="/open-data/preview" className="mt-3 inline-block link text-xs">
+                                See the feed
+                            </Link>
+                        </Panel>
                     </div>
                 </div>
-
             </div>
+        </>
+    );
+}
+
+function ApprovalBar({ label, approved, total, pending }) {
+    const pct = total > 0 ? Math.round((approved / total) * 100) : 0;
+
+    return (
+        <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-sm text-ink-700">{label}</span>
+                <span className="flex items-center gap-2">
+                    <span className="text-sm tabular-nums text-ink-600">{approved} of {total}</span>
+                    {pending > 0 && <Badge tone="warning">{pending} waiting</Badge>}
+                </span>
+            </div>
+            <div className="h-2 overflow-hidden rounded-full bg-ink-100">
+                <div
+                    className="h-full rounded-full transition-all duration-500"
+                    style={{ width: `${pct}%`, background: STATUS.good }}
+                />
+            </div>
+        </div>
+    );
+}
+
+function Row({ label, value, muted = false }) {
+    return (
+        <div className="flex items-center justify-between">
+            <dt className={muted ? 'text-ink-500' : 'text-ink-700'}>{label}</dt>
+            <dd className={`tabular-nums ${muted ? 'text-ink-500' : 'font-medium text-ink-900'}`}>{value}</dd>
         </div>
     );
 }

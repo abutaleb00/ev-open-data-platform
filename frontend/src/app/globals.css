@@ -1,120 +1,523 @@
 @import "tailwindcss";
 
-:root {
-  --background: #f4f6f8;
-  --foreground: #0f172a;
-  --surface: #ffffff;
-  --muted: #64748b;
-  --line: #e6eaf0;
-  --amber: #f5a524;
-  --green: #3f9d32;
-  --sidebar: #0c1222;
+/* ==========================================================================
+   EV Open Data Platform - design tokens
+
+   One palette, one set of surfaces, one type scale. Pages compose the
+   component classes further down rather than re-deriving a card or a button
+   out of raw utilities each time, which is what made every screen look
+   slightly different from every other screen.
+   ========================================================================== */
+
+@theme {
+  /* Brand */
+  --color-brand-50:  #fff8e6;
+  --color-brand-100: #ffeebf;
+  --color-brand-200: #ffdf85;
+  --color-brand-300: #ffcd47;
+  --color-brand-400: #ffbb1a;
+  --color-brand-500: #f5a524;  /* primary accent */
+  --color-brand-600: #d98509;
+  --color-brand-700: #a85f06;
+  --color-brand-800: #7a4408;
+  --color-brand-900: #4d2b06;
+
+  /* Secondary / positive */
+  --color-volt-50:  #f2fbec;
+  --color-volt-100: #e0f6d3;
+  --color-volt-200: #c2eaab;
+  --color-volt-300: #9bdc7a;
+  --color-volt-400: #73cb44;  /* brand green */
+  --color-volt-500: #57ad2c;
+  --color-volt-600: #418a20;
+  --color-volt-700: #35691c;
+  --color-volt-800: #2d541b;
+  --color-volt-900: #264819;
+
+  /* Neutral shell */
+  --color-ink-50:  #f6f8fa;
+  --color-ink-100: #eceff3;
+  --color-ink-200: #dde2e9;
+  --color-ink-300: #c3ccd7;
+  --color-ink-400: #94a1b2;
+  --color-ink-500: #6b7990;
+  --color-ink-600: #4d5a70;
+  --color-ink-700: #394658;
+  --color-ink-800: #222d3d;
+  --color-ink-900: #111a27;
+  --color-ink-950: #0c1222;  /* sidebar / dark surfaces */
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, "Cascadia Code", monospace;
+
+  --radius-card: 0.875rem;
+
+  --shadow-card: 0 1px 2px rgb(17 26 39 / 0.04), 0 1px 3px rgb(17 26 39 / 0.06);
+  --shadow-raised: 0 4px 12px rgb(17 26 39 / 0.07), 0 2px 4px rgb(17 26 39 / 0.04);
+  --shadow-pop: 0 16px 40px rgb(17 26 39 / 0.14), 0 4px 12px rgb(17 26 39 / 0.08);
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
-  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+:root {
+  --surface-page: var(--color-ink-50);
+  --surface-card: #ffffff;
+  --surface-sunken: var(--color-ink-100);
+  --border-subtle: var(--color-ink-200);
+  --text-strong: var(--color-ink-900);
+  --text-muted: var(--color-ink-500);
+
+  /* Shell geometry, read by the dashboard layout so the header, sidebar and
+     content column can't drift out of alignment with each other. */
+  --shell-header-h: 4rem;
+  --shell-sidebar-w: 16rem;
+  --shell-sidebar-collapsed-w: 4.75rem;
+  --shell-gutter: 1.5rem;
 }
 
 html {
   scroll-behavior: smooth;
 }
 
+/* Landing-page anchors sit behind a sticky 4rem header, so an in-page jump
+   would otherwise park the section heading underneath the nav bar. */
+section[id] {
+  scroll-margin-top: 5rem;
+}
+
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  background: var(--surface-page);
+  color: var(--text-strong);
+  font-family: var(--font-sans);
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
 }
 
 ::selection {
-  background: #f5a524;
-  color: #0f172a;
+  background: var(--color-brand-300);
+  color: var(--color-ink-900);
 }
 
 :focus-visible {
-  outline: 2px solid #f5a524;
+  outline: 2px solid var(--color-brand-500);
   outline-offset: 2px;
+  border-radius: 0.375rem;
 }
 
-/* Quiet scrollbars so long tables and sidebars don't look like default OS chrome. */
+/* Quiet scrollbars so long tables and the sidebar don't show OS chrome. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #cbd5e1 transparent;
+  scrollbar-color: var(--color-ink-300) transparent;
 }
-
-*::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
+*::-webkit-scrollbar { width: 10px; height: 10px; }
 *::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: var(--color-ink-300);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
+*::-webkit-scrollbar-thumb:hover { background: var(--color-ink-400); }
 
-*::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
-  border: 2px solid transparent;
-  background-clip: padding-box;
+/* ==========================================================================
+   Component classes
+   ========================================================================== */
+
+@layer components {
+
+  /* --- Surfaces --------------------------------------------------------- */
+
+  .card {
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+  }
+
+  .card-pad { padding: 1.25rem; }
+
+  @media (min-width: 640px) {
+    .card-pad { padding: 1.5rem; }
+  }
+
+  /* Section headers carry the brand the same way the page header does: a warm
+     amber wash, an amber hairline under the title block, and the amber icon
+     tile supplied by the CardHeader component. Consistent across every card,
+     panel and section on every screen. */
+  .card-header {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 1rem 1.25rem;
+    background: linear-gradient(180deg, var(--color-brand-50) 0%, rgb(255 248 230 / 0.35) 100%);
+    border-bottom: 1px solid var(--color-brand-200);
+    border-top-left-radius: var(--radius-card);
+    border-top-right-radius: var(--radius-card);
+  }
+
+  .card-title {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--color-ink-900);
+    line-height: 1.3;
+  }
+
+  .card-header .card-subtitle { color: var(--color-ink-600); }
+
+  .card-subtitle {
+    font-size: 0.8125rem;
+    color: var(--text-muted);
+    margin-top: 0.1875rem;
+    line-height: 1.45;
+  }
+
+  /* --- Buttons ---------------------------------------------------------- */
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    height: 2.375rem;
+    padding: 0 0.875rem;
+    border-radius: 0.625rem;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease;
+  }
+
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+
+  .btn-sm { height: 2rem; padding: 0 0.6875rem; font-size: 0.8125rem; border-radius: 0.5rem; }
+  .btn-lg { height: 2.75rem; padding: 0 1.25rem; font-size: 0.9375rem; }
+  .btn-icon { width: 2.375rem; padding: 0; }
+  .btn-icon.btn-sm { width: 2rem; }
+
+  .btn-primary {
+    background: var(--color-brand-500);
+    color: var(--color-ink-950);
+    font-weight: 600;
+    box-shadow: var(--shadow-card);
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--color-brand-400); }
+
+  .btn-secondary {
+    background: var(--surface-card);
+    border-color: var(--border-subtle);
+    color: var(--color-ink-700);
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--color-ink-50);
+    border-color: var(--color-ink-300);
+    color: var(--color-ink-900);
+  }
+
+  .btn-dark {
+    background: var(--color-ink-900);
+    color: #fff;
+  }
+  .btn-dark:hover:not(:disabled) { background: var(--color-ink-800); }
+
+  .btn-ghost { color: var(--color-ink-600); }
+  .btn-ghost:hover:not(:disabled) { background: var(--color-ink-100); color: var(--color-ink-900); }
+
+  .btn-danger { background: #e11d48; color: #fff; }
+  .btn-danger:hover:not(:disabled) { background: #be123c; }
+
+  .btn-danger-ghost { color: #e11d48; }
+  .btn-danger-ghost:hover:not(:disabled) { background: #fff1f2; }
+
+  /* --- Form controls ---------------------------------------------------- */
+
+  .field { display: flex; flex-direction: column; gap: 0.375rem; min-width: 0; }
+
+  .field-label {
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--color-ink-700);
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+  }
+
+  .field-hint { font-size: 0.75rem; color: var(--text-muted); line-height: 1.45; }
+  .field-error { font-size: 0.75rem; color: #e11d48; line-height: 1.45; }
+
+  .input,
+  .select,
+  .textarea {
+    width: 100%;
+    min-height: 2.375rem;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    color: var(--text-strong);
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 0.625rem;
+    transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
+  }
+
+  .input::placeholder, .textarea::placeholder { color: var(--color-ink-400); }
+
+  .input:focus, .select:focus, .textarea:focus {
+    outline: none;
+    border-color: var(--color-brand-500);
+    box-shadow: 0 0 0 3px rgb(245 165 36 / 0.18);
+  }
+
+  .input:disabled, .select:disabled, .textarea:disabled {
+    background: var(--surface-sunken);
+    color: var(--color-ink-500);
+    cursor: not-allowed;
+  }
+
+  .select {
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%236b7990' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.625rem center;
+    padding-right: 2.25rem;
+  }
+
+  .textarea { min-height: 5rem; resize: vertical; line-height: 1.5; }
+
+  /* A field the current role may see but not change. Visibly inert rather
+     than silently ignored on save. */
+  .input-locked {
+    background: var(--surface-sunken);
+    border-style: dashed;
+    color: var(--color-ink-600);
+  }
+
+  /* --- Badges ----------------------------------------------------------- */
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3125rem;
+    padding: 0.1875rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.25rem;
+    white-space: nowrap;
+    /* A badge always hugs its text. Without this, a badge placed in a column
+       flex container gets stretched to the full column width by the default
+       `align-items: stretch`, which is how the status pills ended up spanning
+       their whole table cell. */
+    width: fit-content;
+    max-width: 100%;
+  }
+
+  .badge-neutral { background: var(--color-ink-100); color: var(--color-ink-700); }
+  .badge-brand   { background: var(--color-brand-50);  color: var(--color-brand-700); }
+  .badge-success { background: var(--color-volt-50);   color: var(--color-volt-700); }
+  .badge-warning { background: #fff7ed; color: #c2410c; }
+  .badge-danger  { background: #fff1f2; color: #be123c; }
+  .badge-info    { background: #eff6ff; color: #1d4ed8; }
+
+  .badge-dot {
+    width: 0.4375rem;
+    height: 0.4375rem;
+    border-radius: 9999px;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+
+  /* --- Tables ----------------------------------------------------------- */
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+  }
+
+  .table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; }
+
+  /* Header in the logo's amber, #f5a524 (brand-500), with bold white labels.
+     Chosen deliberately by the product owner. Note for future editors: white on
+     this amber measures ~2:1, under the 4.5:1 WCAG floor for 12px text. The
+     bold weight and the slight letter-spacing below are there to claw back as
+     much legibility as possible without changing the colour. If accessibility
+     ever has to be met, the one-line fix is to switch this to
+     `var(--color-brand-700)` (white reaches 4.9:1 there) or to flip the text to
+     `var(--color-ink-950)` on this same amber (8.4:1). */
+  .table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--color-brand-500);
+    padding: 0.6875rem 1rem;
+    text-align: left;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: #ffffff;
+    white-space: nowrap;
+    border-bottom: 1px solid var(--color-brand-600);
+    /* Column rule, in a lighter amber so it reads as a divider rather than a
+       second colour. */
+    border-right: 1px solid var(--color-brand-400);
+  }
+
+  .table thead th:last-child { border-right: none; }
+  .table thead th:first-child { border-top-left-radius: var(--radius-card); }
+  .table thead th:last-child  { border-top-right-radius: var(--radius-card); }
+
+  .table tbody td {
+    padding: 0.8125rem 1rem;
+    border-bottom: 1px solid var(--border-subtle);
+    border-right: 1px solid var(--color-ink-100);
+    color: var(--color-ink-700);
+    vertical-align: middle;
+    background: var(--surface-card);
+  }
+
+  .table tbody td:last-child { border-right: none; }
+
+  /* Zebra striping. The stripe is the very light neutral rather than a tint of
+     the brand, so the yellow header stays the only saturated element and the
+     rows don't compete with the status badges inside them. */
+  .table tbody tr:nth-child(even) td { background: var(--color-ink-50); }
+
+  .table tbody tr:last-child td { border-bottom: none; }
+
+  /* Must follow the stripe rule - same specificity, so source order decides. */
+  .table tbody tr:hover td { background: var(--color-brand-50); }
+
+  .table-cell-strong { color: var(--text-strong); font-weight: 500; }
+
+  /* --- App shell -------------------------------------------------------- */
+
+  /* The sidebar is the one large branded surface in the product, so it gets a
+     defined treatment rather than flat near-black: a deep navy that settles
+     darker toward the base, and a hairline amber edge tying it to the logo and
+     to the active-item highlight. */
+  .app-sidebar {
+    /* One flat slate navy, no gradient. The original near-black (#0c1222, ~7%
+       lightness) read as a black column where the amber active pill was the
+       only thing with colour in it; this sits around 14% so the panel reads as
+       a deliberate surface. Body text (ink-300) clears 9:1 against it. */
+    background: #1a2433;
+    border-right: 1px solid rgb(255 255 255 / 0.08);
+    /* Amber edge, at an opacity you can actually see. */
+    box-shadow: inset -2px 0 0 0 rgb(245 165 36 / 0.55);
+  }
+
+  /* The logo block reads as its own header band above the nav. */
+  .app-sidebar-brand {
+    background: rgb(255 255 255 / 0.04);
+    border-bottom: 1px solid rgb(255 255 255 / 0.08);
+  }
+
+  /* The signed-in footer, lifted off the gradient so it doesn't float. */
+  .app-sidebar-footer {
+    background: rgb(255 255 255 / 0.06);
+    border: 1px solid rgb(255 255 255 / 0.1);
+  }
+
+  /* --- Misc ------------------------------------------------------------- */
+
+  .kbd-mono {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    background: var(--surface-sunken);
+    border: 1px solid var(--border-subtle);
+    border-radius: 0.375rem;
+    padding: 0.125rem 0.375rem;
+    color: var(--color-ink-700);
+  }
+
+  .divider { height: 1px; background: var(--border-subtle); border: 0; }
+
+  /* Sub-headings inside a card body. An amber tick on the left marks them as
+     section starts without competing with the card header above. */
+  .section-title {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding-left: 0.625rem;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--color-ink-800);
+  }
+
+  .section-title::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.125rem;
+    bottom: 0.125rem;
+    width: 3px;
+    border-radius: 999px;
+    background: var(--color-brand-500);
+  }
+
+  .section-title > svg { color: var(--color-brand-600); }
+
+  .link {
+    color: var(--color-brand-700);
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    text-decoration-color: var(--color-brand-200);
+  }
+  .link:hover { text-decoration-color: var(--color-brand-500); }
+
+  /* Skeleton placeholder for loading rows/tiles. */
+  .skeleton {
+    background: linear-gradient(90deg, var(--color-ink-100) 25%, var(--color-ink-200) 37%, var(--color-ink-100) 63%);
+    background-size: 400% 100%;
+    animation: skeleton-sweep 1.4s ease infinite;
+    border-radius: 0.5rem;
+  }
+}
+
+/* ==========================================================================
+   Animations
+   ========================================================================== */
+
+@keyframes skeleton-sweep {
+  0%   { background-position: 100% 50%; }
+  100% { background-position: 0 50%; }
 }
 
 @keyframes travel-right {
-  0% { left: 0%; opacity: 0; transform: translate(-50%, -50%) scale(0.6); }
-  10% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
-  90% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  0%   { left: 0%;   opacity: 0; transform: translate(-50%, -50%) scale(0.6); }
+  10%  {             opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  90%  {             opacity: 1; transform: translate(-50%, -50%) scale(1); }
   100% { left: 100%; opacity: 0; transform: translate(-50%, -50%) scale(0.6); }
 }
 
 @keyframes brand-loader-spin {
   from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  to   { transform: rotate(360deg); }
 }
 
-/* Gentler than Tailwind's default animate-ping (which scales to 2x and can
-   visually bleed into whatever sits right below the loader mark) - caps the
-   ripple at 1.4x so it stays contained within the mark's own footprint. */
+/* Gentler than Tailwind's animate-ping, which scales to 2x and visually
+   bleeds into whatever sits below the loader mark. */
 @keyframes brand-loader-ping {
-  0% { transform: scale(1); opacity: 0.35; }
+  0%        { transform: scale(1);   opacity: 0.35; }
   75%, 100% { transform: scale(1.4); opacity: 0; }
 }
 
-/* Signed-in workspace. Pages still use the older dense utility classes;
-   these rules calm type, case, and selection without rewriting each screen. */
-.workspace .uppercase:not(.font-mono) {
-  text-transform: none;
-  letter-spacing: normal;
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-.workspace .font-black,
-.workspace .font-extrabold {
-  font-weight: 600;
-}
+.animate-pop-in { animation: pop-in .12s ease-out; }
 
-.workspace .tracking-widest,
-.workspace .tracking-wider,
-.workspace .tracking-wide {
-  letter-spacing: normal;
-}
-
-.workspace .text-\[9px\],
-.workspace .text-\[10px\],
-.workspace .text-\[11px\] {
-  font-size: 0.75rem;
-  line-height: 1.25rem;
-}
-
-.workspace :is(input, select, textarea):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not([type="range"]) {
-  font-size: 0.875rem;
-  font-weight: 500;
-}
-
-.workspace .select-none {
-  -webkit-user-select: text;
-  user-select: text;
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

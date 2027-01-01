@@ -1,52 +1,26 @@
 const express = require('express');
-const router = express.Router();
+
 const tariffController = require('../controllers/tariffController');
 const { protect, restrictTo } = require('../middlewares/authMiddleware');
 
-// Defensive wrapper to prevent router crashes if any middleware/handler resolves as undefined
-const safeMw = (mw, name) => {
-    if (typeof mw === 'function') return mw;
-    console.warn(`[Warning] Route handler/middleware '${name}' is undefined or not a function (received ${typeof mw}). Bypassing.`);
-    return (req, res, next) => next();
-};
+const router = express.Router();
 
-// ------------------------------------------------------
-// TARIFF ROUTES (TENANT-ISOLATED & ROLE-PROTECTED)
-// ------------------------------------------------------
+// These routes were previously wrapped in a "safeMw" helper that replaced any
+// middleware resolving to undefined with a pass-through. On an import typo or a
+// circular require that would have silently removed the role check instead of
+// crashing at boot - a failure mode that is worse than the crash it prevented.
+// If a handler is undefined, Express should throw on mount, loudly.
 
-// 1. SECURE ALL PRICING AND COMMERCIAL STRUCTURES GLOBALLY VIA JWT GUARD
-router.use(safeMw(protect, 'protect'));
+// Every pricing and commercial structure is behind the JWT guard.
+router.use(protect);
 
-// 2. READ PERMISSIONS: Super Admins, Company Admins, and Staff
-router.get(
-    '/',
-    safeMw(restrictTo && restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN', 'STAFF'), 'restrictTo'),
-    safeMw(tariffController.getAllTariffs, 'getAllTariffs')
-);
+// Read: Super Admin, Company Admin, Staff.
+router.get('/', restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN', 'STAFF'), tariffController.getAllTariffs);
+router.get('/:id', restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN', 'STAFF'), tariffController.getTariffById);
 
-router.get(
-    '/:id',
-    safeMw(restrictTo && restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN', 'STAFF'), 'restrictTo'),
-    safeMw(tariffController.getTariffById, 'getTariffById')
-);
-
-// 3. MUTATION PRIVILEGES: Restricted strictly to Super Admins and Company Admins
-router.post(
-    '/',
-    safeMw(restrictTo && restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN'), 'restrictTo'),
-    safeMw(tariffController.createTariff, 'createTariff')
-);
-
-router.put(
-    '/:id',
-    safeMw(restrictTo && restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN'), 'restrictTo'),
-    safeMw(tariffController.updateTariff, 'updateTariff')
-);
-
-router.delete(
-    '/:id',
-    safeMw(restrictTo && restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN'), 'restrictTo'),
-    safeMw(tariffController.deleteTariff, 'deleteTariff')
-);
+// Mutate: Super Admin and Company Admin only.
+router.post('/', restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN'), tariffController.createTariff);
+router.put('/:id', restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN'), tariffController.updateTariff);
+router.delete('/:id', restrictTo('SUPER_ADMIN', 'COMPANY_ADMIN'), tariffController.deleteTariff);
 
 module.exports = router;

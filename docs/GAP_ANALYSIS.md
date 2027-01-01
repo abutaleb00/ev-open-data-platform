@@ -43,10 +43,150 @@ An earlier version of this document (and this project's own analysis, before thi
 
 It is still **inert in this deployment**, but for a different, verified reason: `next.config.mjs` sets `output: 'export'`, and Next.js does not support Proxy/Middleware in static export mode at all — `next build` prints `⚠ Statically exporting a Next.js application via 'next export' disables API routes and middleware` and the exported static bundle never invokes it at request time (confirmed by an actual local build). The real, enforced route protection is the client-side redirect in `src/app/(dashboard)/layout.jsx` plus backend API authorization on every data-fetching call — this was already true before the fix pass and remains true now. The file was left in place with a clarifying comment rather than rewritten, since the code itself isn't broken; if the deployment target ever moves off static export, it starts working exactly as written.
 
+---
+
+# Pass 2 — OCPI 2.2.1 conformance, backend restructure, UI rebuild
+
+A second pass driven by a client review of the live feed against OCPI 2.2.1 and the
+Public Charge Point Regulations 2023. Verified by `node backend/scripts/ocpi-selfcheck.js`
+(62 assertions, no DB required) plus a clean `next build` and `next lint`.
+
+## Fixed: OCPI 2.2.1 conformance
+
+Every item below was raised in the client review. All are corrected in
+`backend/src/ocpi/` and asserted in the self-check.
+
+| Field | Was | Now |
+|---|---|---|
+| `last_updated` on EVSE | **absent** (required by spec) | present on every EVSE, and a change to any connector rolls up to its EVSE and its site, so polling on the top-level value is sufficient |
+| `tariff_ids` | always `[]`, no tariff feed linkage | resolved from the connector's linked `Tariff`, publishing the same id the tariff feed exposes |
+| `party_id` | `CEVuuu` | exactly 3 characters |
+| `country` | `Country` / `United Kingdom` | ISO alpha-3 (`GBR`), with a name→code map |
+| `coordinates` | `53` | `53.000000` — the spec requires a decimal point and 5–7 places |
+| EVSE `status` | `OFFLINE`, `FAULT` | `INOPERATIVE`, `OUTOFORDER` (aliased, not dropped) |
+| `capabilities` | `PointCapability` | validated against the Capability enum; invalid members dropped and reported |
+| `evse_id` | `APIE ChargePointId_0` | eMI3 form, e.g. `GB*CEV*EAPIECHARGEPOINTID0` |
+| `max_electric_power` | `5000000` (5 MW) | reconciled against V × A × phases; a kW column holding watts is detected |
+| `max_voltage` | `440` on 3-phase | `230` — the spec wants line-to-neutral |
+| `parking_type` | `UNKNOWN` (not a real value) | omitted when unset; there is no `UNKNOWN` member |
+| `facilities` | `rrrr` | validated against the Facility enum |
+| `operator.name` | `Tariff` | taken from the `Company` record, which is authoritative |
+| image `type` | `OTHER` / `image/jpeg` | the file format (`jpeg`), which is what `Image.type` means |
+| `related_locations` | `12, 12` | dropped unless a real coordinate pair; otherwise omitted |
+| `opening_times` | `twentyfourseven: false` with no hours — i.e. never open | either `twentyfourseven: true`, or real `regular_hours`, or the field is omitted (OCPI reads an absent value as always open) |
+| blank optionals | `""` / `null` emitted | omitted. `terms_and_conditions` is dropped unless it parses as a URL |
+| leading/trailing spaces | present, including in IDs | trimmed everywhere |
+| response envelope | `{ name, message, meta, data }` | `{ data, status_code, status_message, timestamp }` plus OCPI's `X-Total-Count` / `X-Limit` / `Link` pagination headers. `meta` is retained alongside as a documented extension the portal reads |
+
+Two further conformance changes worth calling out:
+
+- **The public Location feed now requires `publish: true`.** OCPI's `publish` flag exists precisely to mean "do not expose this site publicly", and the feed previously ignored it.
+- **The public Location feed now requires the operator's company to be `ACTIVE`,** matching the rule the tariff feed already applied.
+
+**Values are normalised on write, not only on read.** Partner sync, ingest, the delta PATCH endpoints and the admin portal all coerce onto the vocabulary before storing, so the database stops accumulating values the feed has to repair on every request.
+
+## Fixed: cross-tenant and correctness bugs found in this pass
+
+1. **Connectors accepted any `tariffId` without an ownership check.** `connectorController.createConnector` / `updateConnector` took `tariffId` straight from the request body. A host could attach another operator's tariff to their own connector — publishing a price that wasn't theirs and leaking the tariff's existence across the tenant boundary. Both paths now verify the tariff belongs to the connector's owning company and return `403` otherwise. The same check was added to the portal's site editor (`locationMetadataController`).
+2. **`tariffRoutes.js` could silently drop its role checks.** Every handler was wrapped in a `safeMw()` helper that replaced anything resolving to `undefined` with a pass-through `next()`. On an import typo or a circular require, `restrictTo('SUPER_ADMIN', ...)` would have been *removed* rather than crashing — a worse failure than the one it prevented. The wrapper is gone from `tariffRoutes.js` and `openDataRoutes.js`; handlers mount directly, so a mistake fails at boot.
+3. **`analyticsController` counted out-of-order units as available.** Its status buckets used an ad-hoc vocabulary (`OCCUPIED`, `FAULTED`, `OUT_OF_SERVICE`, `OPERATIONAL`) and its fallback branch folded *any* unrecognised status into `AVAILABLE`. With statuses now stored as OCPI values, every `INOPERATIVE`/`OUTOFORDER`/`BLOCKED` unit would have been reported as ready to use. It now keys on the OCPI enum, sends unrecognised values to `UNKNOWN`, and counts not-yet-published units in their own bucket instead of mixing them in.
+4. **The feed rate limiter's configurable window never took effect.** `express-rate-limit` fixes `windowMs` at construction; only `limit` may be a function. A Super Admin changing the window saw the new value stored and reported back in the 429 body, while the limiter kept enforcing the original 300 s. The limiter instance is now rebuilt when the window changes.
+5. **`locations/page.jsx` threw on every modal close.** `closeModal()` called `setExistingImages([])`, which was never defined — a `ReferenceError` on closing any dialog on that page.
+6. **The site editor fetched the wrong things.** It loaded the entire `/locations` list and the entire `/charge-points` list and filtered both client-side, then fell back to `/open-data/feed?search=…` — an endpoint that does not exist. It now uses a single purpose-built `GET /open-data/location/:id/editor`.
+7. **Registration collected data it threw away.** The form asked for a company phone number and a brand colour; `Company` has neither field and `authController` ignores both. Removed.
+8. **The login page linked to `/forgot-password`,** which has no page and no backend endpoint — a guaranteed 404. Replaced with text telling the user to contact an administrator, which is what actually works.
+9. **23 separate `PrismaClient` instances.** Every controller, middleware and util constructed its own at module scope — roughly 23 connection pools for one process, accumulating further on each nodemon reload. All now import the single `src/config/prisma.js`.
+
+## Fixed: structure and dead code
+
+- **`server.js` split** into `server.js` (env validation, listen, graceful shutdown) and `src/app.js` (the Express app, importable without binding a port).
+- **`src/core/`** added: `ApiError`, `asyncHandler`, central `errorHandler`, `respond`, `audit`, and the previously copy-pasted `getClientIp` / `safeJsonParse` / `parseNumericId` helpers. Nine controllers had their own duplicate copies; all now import one.
+- **`src/config/env.js`** added — one validated view of the environment, checked at boot rather than discovered at request time.
+- **`openDataController.js` (1,548 lines) split** into `feedController`, `apiKeyController`, `partnerIngestController`, `locationMetadataController` and `telemetryController`.
+- **Deleted as dead code:** `trafficController.js` (no route imported it; its two functions were near-duplicates of `openDataController`'s), `middlewares/rateLimiter.js` (`publicFeedLimiter`, never mounted), `components/TrafficAnalytics.jsx` (nothing imported it, and it called raw `axios` with a hardcoded path).
+- Net effect on the backend: roughly **2,150 lines removed**.
+
+## Fixed: frontend
+
+- **A real design system.** `globals.css` now defines tokens and component classes; `src/components/ui/` wraps them as primitives. Every page under `(dashboard)` was rewritten against it — no page emits the old dense utility stack, and the transitional `.workspace` normalisation block has been deleted.
+- **`alert()` is gone.** Replaced by a single toast mechanism.
+- **Invalid OCPI values can no longer be typed.** Enum fields are pickers built from `GET /open-data/vocabularies`, so the UI cannot offer a value the backend would reject. Values already stored that are *not* in the vocabulary are surfaced as removable "invalid" chips rather than silently disappearing.
+- **Charts** use a palette validated for colour-vision deficiency and contrast (see `src/lib/chartPalette.js` for the recorded results), with a table fallback.
+- **`react/no-unescaped-entities` errors cleared** and the landing page's sample response corrected — it still advertised the old `{ "message": "ok" }` envelope.
+- `next lint` now reports **0 errors**. The remaining 23 warnings are all `react-hooks/set-state-in-effect` firing on the fetch-on-mount pattern, where the setState runs after an `await`; the rule cannot see through the async boundary. Documented, with the genuine instances fixed, in `frontend/eslint.config.mjs`.
+
 ## Still Open (see `docs/ROADMAP.md` for prioritization)
 
-- **Rate limiting is still in-memory and per-process** (`globalRateLimiter` in `server.js`, `feedRateLimiter`'s cached config in `requestTracker.js`). Horizontal scaling still breaks the intended global limits. Not changed in this pass — needs `rate-limit-redis` (Phase 2 in the roadmap).
-- **Response-shape inconsistencies remain** (`authController.login`'s top-level `token`/`user`, `dashboardController.getDashboardMetrics`'s top-level `role`/`summary`/`chartData`, three different pagination `meta` shapes across `auditController`/`openDataController`/`trafficController`). Not changed in this pass — these are call-signature changes that need frontend updates in lockstep, deferred to avoid scope creep on a security-focused pass.
-- **`trafficController.js`, `maintenanceInterceptor.checkPortalGate`, and `rateLimiter.js`'s `publicFeedLimiter` are still orphaned/dead code.** Harmless (nothing routes to them), left in place rather than deleted in this pass.
-- **`dashboardController.getDashboardMetrics` still aggregates in JavaScript** rather than via DB-side `groupBy`/aggregate queries. Not a correctness bug, but a scale concern deferred to the roadmap.
-- **No automated test suite exists** for either backend or frontend. All fixes in this pass were verified with live manual integration tests against the real dev database (documented inline above) rather than an automated suite, since none exists yet to extend.
+- ~~The Prisma migration history does not match the datasource.~~ **Resolved** — see "Pass 2 addendum" below.
+- **`Connector` has no timestamp columns**, so a connector's `last_updated` is inherited from its parent EVSE. Correct and spec-legal today, but a connector-only change cannot move its own timestamp. Adding `createdAt`/`updatedAt` needs a migration, so it was not done in this pass.
+- **Rate limiting is still in-memory and per-process.** Horizontal scaling still breaks the intended global limits; needs `rate-limit-redis`.
+- **Response-shape inconsistencies remain** in `authController.login` (top-level `token`/`user`) and `dashboardController.getDashboardMetrics` (top-level `role`/`summary`/`chartData`). Changing these requires frontend updates in lockstep.
+- **`dashboardController.getDashboardMetrics` still aggregates in JavaScript** rather than via DB-side `groupBy`.
+- **`maintenanceInterceptor.checkPortalGate` is still unrouted.** The System alerts screen exposes an "Operator portal" switch that writes `portalBlocked`, but no route consumes the gate — so that switch currently has no effect.
+- **No automated test suite exists.** `backend/scripts/ocpi-selfcheck.js` is the first executable check in the repo and covers the OCPI layer only; nothing covers tenant scoping, auth, or the frontend.
+- **`backend/.env` contains plaintext SSH and server credentials** in trailing non-variable lines. The file is correctly untracked by git, but those secrets should be rotated and moved to a password manager.
+
+---
+
+## Pass 2 addendum — SQL Server migration, run against the live database
+
+The platform now runs on a local **SQL Server 2025** default instance
+(`EVChargePointDB`), reached with Windows integrated auth. Docker was not needed.
+
+**Migration history rebuilt.** The four MySQL migrations are archived under
+`prisma/migrations-mysql-archive/` — kept for reference, not replayable. The live
+history is a single `0_init` baseline generated from the schema with
+`prisma migrate diff --from-empty --to-schema-datamodel` and marked applied via
+`prisma migrate resolve --applied 0_init`. `prisma migrate status` reports clean,
+so `prisma migrate deploy` now works on a fresh target.
+
+Two gotchas worth recording, because both cost a cycle:
+
+1. **`migration_lock.toml` must say `provider = "mssql"`, not `"sqlserver"`.**
+   Prisma's datasource name and its internal connector name differ; using the
+   datasource name fails every `migrate` command with `P3019`.
+2. **SQL Server treats multiple NULLs as duplicates in a unique index.** Prisma
+   did not emit a filtered index for the nullable-unique `Company.operatorReferenceId`,
+   so adding the constraint failed with `P2002` while both companies had NULL.
+   They were assigned `ECOCHARGE01` and `MAANRISHFA01`. Anything nullable-and-unique
+   added in future hits this same wall on SQL Server.
+
+The existing dataset (2 operators, 2 users, 2 sites, 2 charge points, 2 connectors,
+2 tariffs, 31 audit entries) was **preserved** — schema changes were applied with
+`db push`, not a reset. A pre-migration backup was taken to
+`backend/EVChargePointDB-before-migration.bak`.
+
+The SQL Server database was also well behind the schema: it was missing the
+`RequestLog` table entirely, plus `Company.operatorReferenceId`, `Company.updatedAt`
+and `Location.locationUid`. All added.
+
+### Verified live against real data
+
+The public feed now returns, for a site stored with defective values:
+
+| Stored | Published |
+|---|---|
+| `countryISO: "GB"` | `"country": "GBR"` |
+| `latitude: 53.73836` | `"latitude": "53.738360"` |
+| `hardwareId: "UK-EV-FAST-90210"` | `"evse_id": "GB*CEV*EUKEVFAST90210"` |
+| `status: "OPERATIONAL"` | `"status": "UNKNOWN"` — not silently "available" |
+| `voltage: 400`, `maxPowerKw: 50` | `"max_voltage": 230`, `"max_electric_power": 22080` |
+| no tariff array | `"tariff_ids": ["tariff_1"]` |
+| `type: "image/jpeg"` | `"type": "jpeg"` |
+
+…wrapped in `{ data, status_code: 1000, status_message, timestamp }` with
+`X-Total-Count` / `X-Limit` headers, `last_updated` on every EVSE and connector,
+the site's own timestamp rolled up to the newest child, and no blank or null keys.
+
+The compliance audit independently reported the same defects in plain language,
+ranked by how many sites share each, and all 17 portal screens rendered with
+**zero browser console errors**.
+
+### Local test credentials
+
+Both existing accounts had unknown passwords and were reset for testing:
+
+- `admin@evopen.co.uk` / `Admin123!` — SUPER_ADMIN
+- `abutaleb142@gmail.com` / `Operator123!` — COMPANY_ADMIN (MaanRishfa IT SOlution)
+
+**These are local development credentials only.** Change them before any deployment.

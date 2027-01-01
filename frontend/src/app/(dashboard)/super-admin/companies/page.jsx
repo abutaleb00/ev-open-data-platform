@@ -1,556 +1,497 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import api from '@/lib/axios';
-import BrandLoader from '@/components/BrandLoader';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
-    Plus, Building2, Search, Edit2, Trash2, Eye,
-    X, Mail, Calendar, AlertCircle, Hash, Users,
-    ShieldCheck, ShieldAlert, Copy, Check, Globe, Image as ImageIcon
+    Building2, Check, Copy, Eye, Globe, Mail, PencilLine, Plus, RefreshCw,
+    ShieldAlert, ShieldCheck, Trash2, Users
 } from 'lucide-react';
 
-export default function CompaniesPage() {
+import api from '@/lib/axios';
+import { formatDateTime } from '@/lib/ocpi';
+import {
+    Badge, Button, Callout, Card, ConfirmDialog, DataTable, EmptyState, LoadingBlock,
+    Modal, PageHeader, SearchInput, Segmented, StatGrid, StatTile, TextField,
+    Toolbar, useToast, toastApiError
+} from '@/components/ui';
+
+const STATUS_TONES = { ACTIVE: 'success', PENDING: 'warning', SUSPENDED: 'danger' };
+const STATUS_LABELS = { ACTIVE: 'Active', PENDING: 'Awaiting approval', SUSPENDED: 'Suspended' };
+
+export default function OperatorsPage() {
+    const toast = useToast();
+
     const [companies, setCompanies] = useState([]);
-    const [filteredCompanies, setFilteredCompanies] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [searchQuery, setSearchQuery] = useState('');
-    const [copied, setCopied] = useState(false);
+    const [refreshing, setRefreshing] = useState(false);
+    const [search, setSearch] = useState('');
+    const [statusFilter, setStatusFilter] = useState('');
+    const [copiedRef, setCopiedRef] = useState(null);
 
-    const [modalMode, setModalMode] = useState(null);
-    const [selectedCompany, setSelectedCompany] = useState(null);
-
-    const [formData, setFormData] = useState({ name: '', contactEmail: '', operatorReferenceId: '' });
+    const [editing, setEditing] = useState(null);
+    const [viewing, setViewing] = useState(null);
+    const [pendingDelete, setPendingDelete] = useState(null);
+    const [pendingStatus, setPendingStatus] = useState(null);
     const [submitting, setSubmitting] = useState(false);
 
-    const formatDate = (dateString) => {
-        if (!dateString) return '—';
-        return new Date(dateString).toLocaleString('en-GB', {
-            day: '2-digit', month: 'short', year: 'numeric',
-            hour: '2-digit', minute: '2-digit'
-        });
-    };
-
-    const fetchCompanies = async () => {
-        setLoading(true);
+    const fetchCompanies = useCallback(async () => {
         try {
             const response = await api.get('/companies');
-            if (response.data.success) {
-                setCompanies(response.data.data);
-                setFilteredCompanies(response.data.data);
-            }
+            if (response.data?.success) setCompanies(response.data.data);
         } catch (error) {
-            console.error("Failed to fetch companies", error);
+            toastApiError(toast, error, 'Could not load operators.');
         } finally {
             setLoading(false);
+            setRefreshing(false);
         }
-    };
-
-    useEffect(() => {
-        fetchCompanies();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    useEffect(() => {
-        const query = searchQuery.toLowerCase().trim();
-        const filtered = companies.filter(company =>
-            company.name.toLowerCase().includes(query) ||
-            company.contactEmail.toLowerCase().includes(query) ||
-            (company.operatorReferenceId && company.operatorReferenceId.toLowerCase().includes(query)) ||
-            (company.status && company.status.toLowerCase().includes(query)) ||
-            (company.website && company.website.toLowerCase().includes(query))
-        );
-        setFilteredCompanies(filtered);
-    }, [searchQuery, companies]);
+    useEffect(() => { fetchCompanies(); }, [fetchCompanies]);
 
-    const openModal = (mode, company = null) => {
-        setModalMode(mode);
-        setSelectedCompany(company);
-        setCopied(false);
-        if (company && (mode === 'edit' || mode === 'details')) {
-            setFormData({
-                name: company.name,
-                contactEmail: company.contactEmail,
-                operatorReferenceId: company.operatorReferenceId || ''
-            });
-        } else {
-            setFormData({ name: '', contactEmail: '', operatorReferenceId: '' });
+    const rows = useMemo(() => {
+        const query = search.trim().toLowerCase();
+        return companies.filter((c) => {
+            if (statusFilter && (c.status || 'PENDING') !== statusFilter) return false;
+            if (!query) return true;
+            return [c.name, c.contactEmail, c.operatorReferenceId, c.status]
+                .filter(Boolean)
+                .some((value) => String(value).toLowerCase().includes(query));
+        });
+    }, [companies, search, statusFilter]);
+
+    const counts = useMemo(
+        () => ({
+            total: companies.length,
+            active: companies.filter((c) => c.status === 'ACTIVE').length,
+            pending: companies.filter((c) => (c.status || 'PENDING') === 'PENDING').length,
+            suspended: companies.filter((c) => c.status === 'SUSPENDED').length
+        }),
+        [companies]
+    );
+
+    const copyReference = async (reference) => {
+        try {
+            await navigator.clipboard.writeText(reference);
+            setCopiedRef(reference);
+            setTimeout(() => setCopiedRef((v) => (v === reference ? null : v)), 1500);
+        } catch (_) {
+            toast.error('Could not copy', 'Your browser blocked clipboard access.');
         }
     };
 
-    const closeModal = () => {
-        setModalMode(null);
-        setSelectedCompany(null);
-        setFormData({ name: '', contactEmail: '', operatorReferenceId: '' });
-    };
-
-    const handleSave = async (e) => {
-        e.preventDefault();
+    const save = async (event) => {
+        event.preventDefault();
         setSubmitting(true);
+        const { mode, id, data } = editing;
         try {
-            if (modalMode === 'create') {
-                await api.post('/companies', formData);
-            } else if (modalMode === 'edit') {
-                await api.put(`/companies/${selectedCompany.id}`, formData);
-            }
+            if (mode === 'create') await api.post('/companies', data);
+            else await api.put(`/companies/${id}`, data);
+
+            toast.success(mode === 'create' ? 'Operator added' : 'Operator updated');
+            setEditing(null);
             fetchCompanies();
-            closeModal();
         } catch (error) {
-            alert(`Failed to ${modalMode} company: ` + (error.response?.data?.message || 'Unknown error'));
+            toastApiError(toast, error, 'Could not save that operator.');
         } finally {
             setSubmitting(false);
         }
     };
 
-    const handleDelete = async () => {
+    const confirmStatus = async () => {
+        const { company, target } = pendingStatus;
         setSubmitting(true);
         try {
-            await api.delete(`/companies/${selectedCompany.id}`);
-            fetchCompanies();
-            closeModal();
-        } catch (error) {
-            alert(error.response?.data?.message || "Failed to delete company");
-        } finally {
-            setSubmitting(false);
-        }
-    };
-
-    const handleToggleStatus = async (id, currentStatus) => {
-        setSubmitting(true);
-        const targetStatus = currentStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-        try {
-            const response = await api.put(`/admin/companies/${id}/status`, { status: targetStatus });
-            if (response.data.success) {
-                setCompanies(prev => prev.map(c => c.id === id ? { ...c, status: targetStatus } : c));
-                if (selectedCompany && selectedCompany.id === id) {
-                    setSelectedCompany(prev => ({ ...prev, status: targetStatus }));
-                }
+            const response = await api.put(`/admin/companies/${company.id}/status`, { status: target });
+            if (response.data?.success) {
+                setCompanies((current) => current.map((c) => (c.id === company.id ? { ...c, status: target } : c)));
+                toast.success(
+                    target === 'ACTIVE' ? 'Operator activated' : 'Operator suspended',
+                    target === 'ACTIVE'
+                        ? `${company.name} can sign in and publish data.`
+                        : `${company.name} is blocked and their public feed stops returning data.`
+                );
             }
+            setPendingStatus(null);
         } catch (error) {
-            alert(error.response?.data?.message || "Failed to update status.");
+            toastApiError(toast, error, 'Could not change that operator.');
         } finally {
             setSubmitting(false);
         }
     };
 
-    const handleCopyRefId = (text) => {
-        navigator.clipboard.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+    const confirmDelete = async () => {
+        setSubmitting(true);
+        try {
+            await api.delete(`/companies/${pendingDelete.id}`);
+            toast.success('Operator deleted', `${pendingDelete.name} and all of their data were removed.`);
+            setPendingDelete(null);
+            setViewing(null);
+            fetchCompanies();
+        } catch (error) {
+            toastApiError(toast, error, 'Could not delete that operator.');
+        } finally {
+            setSubmitting(false);
+        }
     };
 
-    return (
-        <div className="space-y-6 max-w-7xl mx-auto px-2">
-
-            {/* Header & Controls */}
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
-                <div className="flex items-center space-x-4">
-                    <div className="p-3 bg-indigo-50 rounded-xl text-indigo-600 border border-indigo-100">
-                        <Building2 size={24} />
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-semibold text-slate-950 tracking-tight">Operators</h2>
-                        <p className="text-sm text-slate-500 mt-1">Companies on the platform, and whether they are active.</p>
-                    </div>
+    const columns = [
+        {
+            key: 'name',
+            header: 'Operator',
+            render: (c) => (
+                <div className="min-w-0">
+                    <p className="table-cell-strong truncate">{c.name}</p>
+                    <p className="flex items-center gap-1.5 truncate text-xs text-ink-500">
+                        <Mail size={11} className="shrink-0" />
+                        {c.contactEmail}
+                    </p>
                 </div>
-
-                <div className="flex flex-col sm:flex-row w-full sm:w-auto gap-3">
-                    <div className="relative w-full sm:w-64">
-                        <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                            <Search size={16} className="text-slate-400" />
-                        </div>
-                        <input
-                            type="text"
-                            placeholder="Search operator name, ref ID, email..."
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                            className="block w-full pl-9 pr-3 py-2 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-hidden focus:ring-2 focus:ring-slate-900/10 transition-all bg-slate-50 focus:bg-white text-slate-800 placeholder-slate-400"
+            )
+        },
+        {
+            key: 'reference',
+            header: 'Feed reference',
+            hideBelow: 'md',
+            render: (c) =>
+                c.operatorReferenceId ? (
+                    <button
+                        type="button"
+                        onClick={() => copyReference(c.operatorReferenceId)}
+                        title="Copy"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-ink-200 bg-ink-50 px-1.5 py-0.5 transition-colors hover:border-ink-300"
+                    >
+                        <code className="font-mono text-xs text-ink-600">{c.operatorReferenceId}</code>
+                        {copiedRef === c.operatorReferenceId
+                            ? <Check size={10} className="text-volt-600" />
+                            : <Copy size={10} className="text-ink-400" />}
+                    </button>
+                ) : (
+                    <Badge tone="warning">Not assigned</Badge>
+                )
+        },
+        {
+            key: 'scale',
+            header: 'Sites',
+            align: 'center',
+            hideBelow: 'lg',
+            width: '5rem',
+            render: (c) => <Badge tone="neutral">{c._count?.locations ?? c.locationsCount ?? 0}</Badge>
+        },
+        {
+            key: 'users',
+            header: 'Users',
+            align: 'center',
+            hideBelow: 'lg',
+            width: '5rem',
+            render: (c) => <Badge tone="neutral"><Users size={11} />{c._count?.users ?? c.usersCount ?? 0}</Badge>
+        },
+        {
+            key: 'status',
+            header: 'Status',
+            render: (c) => {
+                const status = c.status || 'PENDING';
+                return <Badge tone={STATUS_TONES[status] || 'neutral'} dot>{STATUS_LABELS[status] || status}</Badge>;
+            }
+        },
+        {
+            key: 'actions',
+            header: '',
+            align: 'right',
+            width: '9rem',
+            render: (c) => {
+                const suspended = c.status === 'SUSPENDED';
+                return (
+                    <div className="flex items-center justify-end gap-1">
+                        <Button variant="ghost" size="sm" icon={Eye} onClick={() => setViewing(c)} aria-label="View" />
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            icon={PencilLine}
+                            onClick={() => setEditing({
+                                mode: 'edit',
+                                id: c.id,
+                                data: {
+                                    name: c.name || '',
+                                    contactEmail: c.contactEmail || '',
+                                    operatorReferenceId: c.operatorReferenceId || ''
+                                }
+                            })}
+                            aria-label="Edit"
+                        />
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            icon={suspended ? ShieldCheck : ShieldAlert}
+                            className={suspended ? 'text-volt-600' : 'text-ink-400 hover:text-rose-600'}
+                            onClick={() => setPendingStatus({ company: c, target: suspended ? 'ACTIVE' : 'SUSPENDED' })}
+                            aria-label={suspended ? 'Activate' : 'Suspend'}
                         />
                     </div>
+                );
+            }
+        }
+    ];
 
-                    <button
-                        onClick={() => openModal('create')}
-                        className="flex items-center justify-center space-x-2 bg-slate-900 hover:bg-slate-800 text-white px-5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-sm active:scale-98 cursor-pointer"
-                    >
-                        <Plus size={14} strokeWidth={2.5} />
-                        <span>Add Operator</span>
-                    </button>
-                </div>
+    return (
+        <>
+            <PageHeader
+                title="Operators"
+                description="Every charge point operator on the platform, and whether their data is being published."
+                icon={Building2}
+                breadcrumbs={[{ label: 'Platform admin' }, { label: 'Operators' }]}
+                actions={
+                    <>
+                        <Button variant="secondary" icon={RefreshCw} loading={refreshing} onClick={() => { setRefreshing(true); fetchCompanies(); }}>
+                            Refresh
+                        </Button>
+                        <Button
+                            variant="primary"
+                            icon={Plus}
+                            onClick={() => setEditing({ mode: 'create', data: { name: '', contactEmail: '', operatorReferenceId: '' } })}
+                        >
+                            Add an operator
+                        </Button>
+                    </>
+                }
+            />
+
+            <div className="space-y-5">
+                {counts.pending > 0 && (
+                    <Callout tone="warning" icon={ShieldAlert} title={`${counts.pending} operator${counts.pending === 1 ? '' : 's'} awaiting approval`}>
+                        A pending operator can&apos;t sign in and their feed returns nothing. Activate them once you
+                        have verified who they are.
+                    </Callout>
+                )}
+
+                <StatGrid columns={4}>
+                    <StatTile label="Operators" value={counts.total} icon={Building2} tone="neutral" />
+                    <StatTile label="Active" value={counts.active} icon={ShieldCheck} tone="success" />
+                    <StatTile label="Awaiting approval" value={counts.pending} icon={ShieldAlert} tone={counts.pending ? 'warning' : 'neutral'} />
+                    <StatTile label="Suspended" value={counts.suspended} icon={ShieldAlert} tone={counts.suspended ? 'danger' : 'neutral'} />
+                </StatGrid>
+
+                <Card>
+                    <Toolbar>
+                        <SearchInput
+                            value={search}
+                            onChange={setSearch}
+                            placeholder="Search by name, email or feed reference"
+                            className="w-full lg:max-w-sm"
+                        />
+                        <Segmented
+                            value={statusFilter}
+                            onChange={setStatusFilter}
+                            options={[
+                                { value: '', label: 'All' },
+                                { value: 'ACTIVE', label: 'Active' },
+                                { value: 'PENDING', label: 'Pending' },
+                                { value: 'SUSPENDED', label: 'Suspended' }
+                            ]}
+                        />
+                    </Toolbar>
+
+                    {loading ? (
+                        <LoadingBlock label="Loading operators" />
+                    ) : (
+                        <DataTable
+                            columns={columns}
+                            rows={rows}
+                            empty={
+                                <EmptyState
+                                    icon={Building2}
+                                    title={search || statusFilter ? 'Nothing matches that' : 'No operators yet'}
+                                    description={search || statusFilter ? 'Try a different search or filter.' : 'Add the first operator to the platform.'}
+                                />
+                            }
+                        />
+                    )}
+                </Card>
             </div>
 
-            {/* Table */}
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                <div className="overflow-x-auto">
-                    <table className="min-w-full divide-y divide-slate-100">
-                        <thead className="bg-slate-50/70">
-                            <tr>
-                                <th scope="col" className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Company & Ref ID</th>
-                                <th scope="col" className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Contact & Portal</th>
-                                <th scope="col" className="px-6 py-4 text-center text-[11px] font-black uppercase text-slate-500 tracking-wider">Metrics</th>
-                                <th scope="col" className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Status</th>
-                                <th scope="col" className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Created Date</th>
-                                <th scope="col" className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Modified Date</th>
-                                <th scope="col" className="px-6 py-4 text-right text-[11px] font-black uppercase text-slate-500 tracking-wider">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody className="bg-white divide-y divide-slate-100">
-                            {loading ? (
-                                <tr>
-                                    <td colSpan="7" className="px-6 py-16 text-center">
-                                        <div className="flex flex-col items-center justify-center space-y-3 text-slate-400">
-                                            <BrandLoader label="Loading operators schema" />
-                                        </div>
-                                    </td>
-                                </tr>
-                            ) : filteredCompanies.length === 0 ? (
-                                <tr>
-                                    <td colSpan="7" className="px-6 py-16 text-center">
-                                        <div className="flex flex-col items-center justify-center text-slate-400 space-y-2">
-                                            <AlertCircle size={32} className="text-slate-300" />
-                                            <p className="text-sm font-black text-slate-700">No operator containers found</p>
-                                        </div>
-                                    </td>
-                                </tr>
-                            ) : (
-                                filteredCompanies.map((company) => {
-                                    const logoUrl = company.logo?.url || company.operator?.logo?.url;
-                                    return (
-                                        <tr key={company.id} className="hover:bg-slate-50/50 transition-colors group">
-                                            <td className="px-6 py-4 whitespace-nowrap">
-                                                <div className="flex items-center">
-                                                    {logoUrl ? (
-                                                        <div className="h-10 w-10 flex-shrink-0 rounded-xl bg-white border border-slate-200 p-1 flex items-center justify-center shadow-2xs overflow-hidden">
-                                                            <img
-                                                                src={logoUrl}
-                                                                alt={company.name}
-                                                                className="h-full w-full object-contain"
-                                                                onError={(e) => { e.target.style.display = 'none'; }}
-                                                            />
-                                                        </div>
-                                                    ) : (
-                                                        <div className="h-10 w-10 flex-shrink-0 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600 font-black border border-slate-200 uppercase text-xs">
-                                                            {company.name.charAt(0)}
-                                                        </div>
-                                                    )}
-                                                    <div className="ml-4">
-                                                        <div className="text-sm font-extrabold text-slate-900">{company.name}</div>
-                                                        <div className="flex items-center space-x-2 mt-0.5">
-                                                            <span className="text-[10px] font-mono font-bold text-slate-400">ID: #{company.id}</span>
-                                                            {company.operatorReferenceId && (
-                                                                <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 font-mono text-[9px] font-bold border border-indigo-100">
-                                                                    REF: {company.operatorReferenceId}
-                                                                </span>
-                                                            )}
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap">
-                                                <div className="space-y-1">
-                                                    <div className="flex items-center text-xs font-semibold text-slate-600">
-                                                        <Mail size={13} className="mr-2 text-slate-400 shrink-0" />
-                                                        {company.contactEmail}
-                                                    </div>
-                                                    {company.website && (
-                                                        <div className="flex items-center text-xs font-medium text-indigo-600 hover:underline">
-                                                            <Globe size={13} className="mr-2 text-indigo-400 shrink-0" />
-                                                            <a href={company.website} target="_blank" rel="noopener noreferrer">
-                                                                {company.website.replace(/^https?:\/\//, '')}
-                                                            </a>
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-center">
-                                                <div className="flex items-center justify-center space-x-4">
-                                                    <div className="flex flex-col items-center">
-                                                        <span className="text-xs font-extrabold text-slate-900">{company._count?.users ?? 0}</span>
-                                                        <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Users</span>
-                                                    </div>
-                                                    <div className="h-6 w-px bg-slate-100"></div>
-                                                    <div className="flex flex-col items-center">
-                                                        <span className="text-xs font-extrabold text-slate-900">{company._count?.locations ?? 0}</span>
-                                                        <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Locations</span>
-                                                    </div>
-                                                    <div className="h-6 w-px bg-slate-100"></div>
-                                                    <div className="flex flex-col items-center">
-                                                        <span className="text-xs font-extrabold text-slate-900">{company._count?.chargePoints ?? 0}</span>
-                                                        <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">EVSEs</span>
-                                                    </div>
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap">
-                                                <span className={`px-2.5 py-0.5 inline-flex text-[10px] font-black rounded-full border ${company.status === 'SUSPENDED'
-                                                    ? 'bg-amber-50 text-amber-700 border-amber-200'
-                                                    : company.status === 'PENDING'
-                                                        ? 'bg-blue-50 text-blue-700 border-blue-200 animate-pulse'
-                                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                                    }`}>
-                                                    {company.status || 'ACTIVE'}
-                                                </span>
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-xs font-semibold text-slate-500">
-                                                {formatDate(company.createdAt)}
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-xs font-semibold text-slate-500">
-                                                {formatDate(company.updatedAt)}
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                                                <div className="flex items-center justify-end space-x-1">
-                                                    <button onClick={() => openModal('details', company)} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer" title="View Details">
-                                                        <Eye size={16} />
-                                                    </button>
-                                                    <button onClick={() => openModal('edit', company)} className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer" title="Edit Properties">
-                                                        <Edit2 size={16} />
-                                                    </button>
-                                                    <button onClick={() => openModal('delete', company)} className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer" title="Delete Container">
-                                                        <Trash2 size={16} />
-                                                    </button>
-                                                </div>
-                                            </td>
-                                        </tr>
-                                    );
-                                })
-                            )}
-                        </tbody>
-                    </table>
+            <OperatorEditor
+                state={editing}
+                onChange={(patch) => setEditing((e) => ({ ...e, data: { ...e.data, ...patch } }))}
+                onClose={() => setEditing(null)}
+                onSubmit={save}
+                submitting={submitting}
+            />
+
+            <OperatorDetails
+                company={viewing}
+                onClose={() => setViewing(null)}
+                onDelete={() => setPendingDelete(viewing)}
+                onCopyReference={copyReference}
+                copiedRef={copiedRef}
+            />
+
+            <ConfirmDialog
+                open={Boolean(pendingStatus)}
+                onClose={() => setPendingStatus(null)}
+                onConfirm={confirmStatus}
+                loading={submitting}
+                tone={pendingStatus?.target === 'ACTIVE' ? 'primary' : 'danger'}
+                title={pendingStatus?.target === 'ACTIVE' ? 'Activate this operator?' : 'Suspend this operator?'}
+                confirmLabel={pendingStatus?.target === 'ACTIVE' ? 'Activate' : 'Suspend'}
+                message={
+                    pendingStatus?.target === 'ACTIVE' ? (
+                        <p>
+                            <span className="font-medium text-ink-900">{pendingStatus?.company?.name}</span> will be
+                            able to sign in, and their approved sites will start appearing on their public feed.
+                        </p>
+                    ) : (
+                        <>
+                            <p>
+                                <span className="font-medium text-ink-900">{pendingStatus?.company?.name}</span> will be
+                                blocked from signing in, and their public feed will stop returning data.
+                            </p>
+                            <p className="mt-2">Their records are kept, and you can reactivate them at any time.</p>
+                        </>
+                    )
+                }
+            />
+
+            <ConfirmDialog
+                open={Boolean(pendingDelete)}
+                onClose={() => setPendingDelete(null)}
+                onConfirm={confirmDelete}
+                loading={submitting}
+                title="Delete this operator?"
+                confirmLabel="Delete everything"
+                message={
+                    <>
+                        <p>
+                            <span className="font-medium text-ink-900">{pendingDelete?.name}</span> will be deleted,
+                            along with every site, charge point, connector, tariff, user and API key belonging to them.
+                        </p>
+                        <p className="mt-2 font-medium text-rose-700">This cannot be undone. Suspending is usually what you want instead.</p>
+                    </>
+                }
+            />
+        </>
+    );
+}
+
+function OperatorEditor({ state, onChange, onClose, onSubmit, submitting }) {
+    if (!state) return null;
+
+    const { mode, data } = state;
+
+    return (
+        <Modal
+            open
+            onClose={onClose}
+            size="md"
+            title={mode === 'create' ? 'Add an operator' : 'Edit operator'}
+            description="The feed reference is how data consumers address this operator's public endpoint."
+            icon={Building2}
+            footer={
+                <>
+                    <Button variant="secondary" onClick={onClose} disabled={submitting}>Cancel</Button>
+                    <Button variant="primary" onClick={onSubmit} loading={submitting}>
+                        {mode === 'create' ? 'Add operator' : 'Save changes'}
+                    </Button>
+                </>
+            }
+        >
+            <form onSubmit={onSubmit} className="space-y-4">
+                <TextField
+                    label="Company name"
+                    required
+                    hint="Published as the operator on every one of their sites."
+                    value={data.name}
+                    onChange={(v) => onChange({ name: v })}
+                    placeholder="e.g. Adam Street Charging Ltd"
+                />
+                <TextField
+                    label="Contact email"
+                    required
+                    type="email"
+                    hint="Where platform notices go."
+                    value={data.contactEmail}
+                    onChange={(v) => onChange({ contactEmail: v })}
+                    placeholder="ops@example.com"
+                />
+                <TextField
+                    label="Feed reference"
+                    hint="Used in their public feed URL. Leave blank to generate one automatically."
+                    value={data.operatorReferenceId}
+                    onChange={(v) => onChange({ operatorReferenceId: v })}
+                    inputClassName="font-mono"
+                    placeholder="e.g. ADAMSTREET01"
+                />
+            </form>
+        </Modal>
+    );
+}
+
+function OperatorDetails({ company, onClose, onDelete, onCopyReference, copiedRef }) {
+    if (!company) return null;
+
+    const status = company.status || 'PENDING';
+
+    return (
+        <Modal
+            open
+            onClose={onClose}
+            size="md"
+            title={company.name}
+            description={company.contactEmail}
+            icon={Building2}
+            footer={
+                <>
+                    <Button variant="dangerGhost" icon={Trash2} onClick={onDelete} className="mr-auto">
+                        Delete operator
+                    </Button>
+                    <Button variant="secondary" onClick={onClose}>Close</Button>
+                </>
+            }
+        >
+            <div className="space-y-4">
+                <Badge tone={STATUS_TONES[status] || 'neutral'} dot>{STATUS_LABELS[status] || status}</Badge>
+
+                <dl className="grid gap-3 sm:grid-cols-2">
+                    <Detail label="Sites" value={company._count?.locations ?? company.locationsCount ?? 0} />
+                    <Detail label="Users" value={company._count?.users ?? company.usersCount ?? 0} />
+                    <Detail label="Added" value={formatDateTime(company.createdAt)} />
+                    <Detail label="Last change" value={formatDateTime(company.updatedAt)} />
+                </dl>
+
+                <div>
+                    <p className="section-title mb-2"><Globe size={14} /> Public feed</p>
+                    {company.operatorReferenceId ? (
+                        <button
+                            type="button"
+                            onClick={() => onCopyReference(company.operatorReferenceId)}
+                            className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-ink-200 bg-ink-50 px-3 py-2.5 text-left transition-colors hover:border-ink-300"
+                        >
+                            <code className="min-w-0 flex-1 truncate font-mono text-xs text-ink-700">
+                                /open-data/public/location/{company.operatorReferenceId}
+                            </code>
+                            {copiedRef === company.operatorReferenceId
+                                ? <Check size={14} className="shrink-0 text-volt-600" />
+                                : <Copy size={14} className="shrink-0 text-ink-400" />}
+                        </button>
+                    ) : (
+                        <Callout tone="warning" icon={Globe} title="No feed reference">
+                            Assign one before this operator&apos;s data can be published.
+                        </Callout>
+                    )}
                 </div>
+
+                <Link prefetch={false} href="/open-data/compliance" className="link text-sm">
+                    Check this operator&apos;s data quality
+                </Link>
             </div>
+        </Modal>
+    );
+}
 
-            {/* Modals */}
-            {modalMode && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-in fade-in duration-150">
-                    <div className="fixed inset-0 bg-slate-950/40 backdrop-blur-xs transition-opacity" onClick={closeModal}></div>
-
-                    <div className="relative bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden transform transition-all border border-slate-100 animate-in zoom-in-95 duration-200">
-
-                        {/* Modal Header */}
-                        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
-                            <h3 className="text-sm font-black text-slate-900 uppercase tracking-wider">
-                                {modalMode === 'create' && 'Provision Operator Network'}
-                                {modalMode === 'edit' && 'Modify Operator Scope'}
-                                {modalMode === 'details' && 'Operator Audit Specs'}
-                                {modalMode === 'delete' && 'Confirm Destructive Wipe'}
-                            </h3>
-                            <button onClick={closeModal} className="text-slate-400 hover:text-slate-600 hover:bg-slate-100 p-1 rounded-lg transition-colors cursor-pointer">
-                                <X size={16} />
-                            </button>
-                        </div>
-
-                        {/* Form (Create / Edit) */}
-                        {(modalMode === 'create' || modalMode === 'edit') && (
-                            <form onSubmit={handleSave} className="p-6 space-y-4">
-                                <div className="space-y-4">
-                                    <div>
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1">Company Registered Legal Name</label>
-                                        <input
-                                            type="text" required
-                                            value={formData.name}
-                                            onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden"
-                                            placeholder="e.g. EcoCharge Grid Infrastructure"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1">Operator Reference ID (Sync Identification Key)</label>
-                                        <input
-                                            type="text"
-                                            value={formData.operatorReferenceId}
-                                            onChange={(e) => setFormData({ ...formData, operatorReferenceId: e.target.value })}
-                                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden uppercase"
-                                            placeholder="e.g. 684C87AD2CF745756546225ECA797E89"
-                                        />
-                                        <p className="text-[10px] text-slate-400 font-medium mt-1">Unique key used by full payload overwrite APIs (`/sync-operator`).</p>
-                                    </div>
-                                    <div>
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1">Corporate Contact Email</label>
-                                        <input
-                                            type="email" required
-                                            value={formData.contactEmail}
-                                            onChange={(e) => setFormData({ ...formData, contactEmail: e.target.value })}
-                                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 transition-all outline-hidden"
-                                            placeholder="contact@company.com"
-                                        />
-                                    </div>
-                                </div>
-                                <div className="flex space-x-3 pt-4 border-t border-slate-100 mt-6">
-                                    <button type="button" onClick={closeModal} className="flex-1 py-2 text-xs font-bold uppercase tracking-wider border border-slate-200 text-slate-700 rounded-xl hover:bg-slate-50 transition-colors cursor-pointer">
-                                        Cancel
-                                    </button>
-                                    <button type="submit" disabled={submitting} className="flex-1 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-black uppercase tracking-wider rounded-xl transition-all disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer">
-                                        {submitting ? 'Committing...' : (modalMode === 'create' ? 'Deploy Container' : 'Save Alignment')}
-                                    </button>
-                                </div>
-                            </form>
-                        )}
-
-                        {/* Details Modal */}
-                        {modalMode === 'details' && selectedCompany && (
-                            <div className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
-
-                                {/* Company Header with Logo */}
-                                <div className="flex items-center space-x-4 pb-4 border-b border-slate-100">
-                                    {selectedCompany.logo?.url || selectedCompany.operator?.logo?.url ? (
-                                        <div className="h-14 w-14 rounded-2xl bg-white border border-slate-200 p-1 flex items-center justify-center shadow-xs shrink-0 overflow-hidden">
-                                            <img
-                                                src={selectedCompany.logo?.url || selectedCompany.operator?.logo?.url}
-                                                alt={selectedCompany.name}
-                                                className="h-full w-full object-contain"
-                                            />
-                                        </div>
-                                    ) : (
-                                        <div className="h-14 w-14 rounded-2xl bg-slate-900 text-white flex items-center justify-center font-black text-base uppercase shrink-0">
-                                            {selectedCompany.name.charAt(0)}
-                                        </div>
-                                    )}
-
-                                    <div>
-                                        <h4 className="text-base font-extrabold text-slate-900 leading-tight">{selectedCompany.name}</h4>
-                                        <div className="flex items-center space-x-2 mt-1">
-                                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider border ${selectedCompany.status === 'SUSPENDED'
-                                                ? 'bg-amber-50 text-amber-700 border-amber-200'
-                                                : selectedCompany.status === 'PENDING'
-                                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
-                                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                                }`}>
-                                                {selectedCompany.status || 'ACTIVE'} STATE
-                                            </span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* General Attributes Grid */}
-                                <div className="grid grid-cols-2 gap-3 text-xs">
-                                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                        <div className="flex items-center text-slate-400 mb-0.5"><Hash size={12} className="mr-1" /> <span className="text-[9px] uppercase tracking-wider font-bold">Tenancy ID</span></div>
-                                        <p className="font-bold text-slate-800">#{selectedCompany.id}</p>
-                                    </div>
-                                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                        <div className="flex items-center text-slate-400 mb-0.5"><Users size={12} className="mr-1" /> <span className="text-[9px] uppercase tracking-wider font-bold">Admin Identities</span></div>
-                                        <p className="font-bold text-slate-800">{selectedCompany._count?.users ?? 0} Nodes</p>
-                                    </div>
-
-                                    {/* Dedicated Operator Ref ID Component */}
-                                    <div className="p-3 bg-indigo-50/50 rounded-xl border border-indigo-100 sm:col-span-2">
-                                        <div className="flex items-center justify-between mb-1">
-                                            <div className="flex items-center text-indigo-600">
-                                                <Hash size={12} className="mr-1" />
-                                                <span className="text-[9px] uppercase tracking-wider font-extrabold">Operator Reference ID</span>
-                                            </div>
-                                            {selectedCompany.operatorReferenceId && (
-                                                <button
-                                                    onClick={() => handleCopyRefId(selectedCompany.operatorReferenceId)}
-                                                    className="flex items-center text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
-                                                >
-                                                    {copied ? <Check size={12} className="mr-1 text-emerald-600" /> : <Copy size={12} className="mr-1" />}
-                                                    <span>{copied ? 'Copied' : 'Copy Key'}</span>
-                                                </button>
-                                            )}
-                                        </div>
-                                        <p className="font-mono text-xs font-bold text-indigo-900 break-all">
-                                            {selectedCompany.operatorReferenceId || <span className="text-slate-400 italic">Not set</span>}
-                                        </p>
-                                    </div>
-
-                                    {/* Contact & Initialization */}
-                                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 sm:col-span-2">
-                                        <div className="flex items-center text-slate-400 mb-0.5"><Mail size={12} className="mr-1" /> <span className="text-[9px] uppercase tracking-wider font-bold">Communications Endpoint</span></div>
-                                        <p className="font-bold text-slate-800 break-all">{selectedCompany.contactEmail}</p>
-                                    </div>
-                                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 sm:col-span-2">
-                                        <div className="flex items-center text-slate-400 mb-0.5"><Calendar size={12} className="mr-1" /> <span className="text-[9px] uppercase tracking-wider font-bold">Initialization Timestamp</span></div>
-                                        <p className="font-bold text-slate-800">{new Date(selectedCompany.createdAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</p>
-                                    </div>
-                                </div>
-
-                                {/* Payload Business Entity Metadata (Operator & Owner Details) */}
-                                {(selectedCompany.operator || selectedCompany.owner) && (
-                                    <div className="p-4 bg-slate-900 text-white rounded-2xl space-y-3">
-                                        <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-indigo-400 block border-b border-slate-800 pb-2">
-                                            OCPI Payload Business Entities
-                                        </span>
-
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                                            {/* Operator JSON Object */}
-                                            {selectedCompany.operator && (
-                                                <div className="space-y-1">
-                                                    <span className="text-[9px] font-bold text-slate-400 uppercase">Operator Entity</span>
-                                                    <p className="font-extrabold text-slate-100">{selectedCompany.operator.name || 'N/A'}</p>
-                                                    {selectedCompany.operator.website && (
-                                                        <a href={selectedCompany.operator.website} target="_blank" rel="noopener noreferrer" className="text-[10px] text-indigo-300 hover:underline block truncate">
-                                                            {selectedCompany.operator.website}
-                                                        </a>
-                                                    )}
-                                                </div>
-                                            )}
-
-                                            {/* Owner JSON Object */}
-                                            {selectedCompany.owner && (
-                                                <div className="space-y-1">
-                                                    <span className="text-[9px] font-bold text-slate-400 uppercase">Owner Entity</span>
-                                                    <p className="font-extrabold text-slate-100">{selectedCompany.owner.name || 'N/A'}</p>
-                                                    {selectedCompany.owner.website && (
-                                                        <a href={selectedCompany.owner.website} target="_blank" rel="noopener noreferrer" className="text-[10px] text-indigo-300 hover:underline block truncate">
-                                                            {selectedCompany.owner.website}
-                                                        </a>
-                                                    )}
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
-                                )}
-
-                                <div className="flex gap-3 pt-3 border-t border-slate-100 mt-4">
-                                    <button
-                                        type="button"
-                                        disabled={submitting}
-                                        onClick={() => handleToggleStatus(selectedCompany.id, selectedCompany.status || 'ACTIVE')}
-                                        className={`flex-1 flex items-center justify-center space-x-1.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${selectedCompany.status === 'SUSPENDED' || selectedCompany.status === 'PENDING'
-                                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                            : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200'
-                                            }`}
-                                    >
-                                        {submitting ? (
-                                            <BrandLoader size="xs" />
-                                        ) : selectedCompany.status === 'SUSPENDED' || selectedCompany.status === 'PENDING' ? (
-                                            <> <ShieldCheck size={13} /> <span>Approve & Activate</span> </>
-                                        ) : (
-                                            <> <ShieldAlert size={13} /> <span>Suspend Tenancy</span> </>
-                                        )}
-                                    </button>
-                                    <button onClick={closeModal} className="px-5 py-2 bg-slate-100 text-slate-700 font-bold text-xs uppercase tracking-wider rounded-xl hover:bg-slate-200 transition-colors cursor-pointer">
-                                        Close
-                                    </button>
-                                </div>
-                            </div>
-                        )}
-
-                        {/* Delete Modal */}
-                        {modalMode === 'delete' && selectedCompany && (
-                            <div className="p-6 space-y-6">
-                                <div className="flex flex-col items-center text-center space-y-3">
-                                    <div className="h-14 w-14 bg-rose-50 rounded-full flex items-center justify-center text-rose-600 shadow-inner">
-                                        <AlertCircle size={26} />
-                                    </div>
-                                    <div>
-                                        <h4 className="text-base font-black text-slate-900">Purge Operator network?</h4>
-                                        <p className="text-xs text-slate-400 font-medium leading-relaxed mt-1 max-w-xs mx-auto">
-                                            Warning: Deleting <span className="font-extrabold text-slate-800">"{selectedCompany.name}"</span> will remove all associated locations, charge points, and tracking keys.
-                                        </p>
-                                    </div>
-                                </div>
-                                <div className="flex space-x-3 pt-4 border-t border-slate-100">
-                                    <button type="button" onClick={closeModal} className="flex-1 py-2 border border-slate-200 text-slate-700 text-xs font-bold uppercase tracking-wider rounded-xl hover:bg-slate-50 transition-colors cursor-pointer">
-                                        Cancel
-                                    </button>
-                                    <button type="button" onClick={handleDelete} disabled={submitting} className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-black uppercase tracking-wider rounded-xl transition-all shadow-sm cursor-pointer">
-                                        {submitting ? 'Purging...' : 'Confirm Purge'}
-                                    </button>
-                                </div>
-                            </div>
-                        )}
-
-                    </div>
-                </div>
-            )}
+function Detail({ label, value }) {
+    return (
+        <div className="rounded-lg border border-ink-200 bg-ink-50/60 px-3 py-2">
+            <dt className="text-xs font-medium text-ink-500">{label}</dt>
+            <dd className="mt-0.5 text-sm text-ink-900">{value ?? '—'}</dd>
         </div>
     );
 }

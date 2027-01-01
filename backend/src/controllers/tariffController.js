@@ -1,15 +1,7 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const { touchCompany } = require('../utils/touchCompany');
 const { safeJsonParse, extractEnergyPrice, applyEnergyPrice } = require('../utils/ocpiTariff');
-
-// Helper Extraction Module: Pulls real client IP safely behind proxies
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for']
-        ? req.headers['x-forwarded-for'].split(',')[0].trim()
-        : req.ip || req.socket?.remoteAddress || '127.0.0.1';
-};
-
+const { getClientIp } = require('../core/http');
 // Shapes a Tariff row (plus its optional raw OCPI object) into the response
 // used by both the list and single-record endpoints, so the two can't drift.
 const buildTariffDetail = (t) => {
@@ -41,6 +33,66 @@ const buildTariffDetail = (t) => {
     };
 };
 
+/**
+ * How many connectors reference each tariff by UID inside their tariffIdsJson
+ * array, as opposed to through the Connector.tariffId relation.
+ *
+ * tariffIdsJson is a JSON-encoded String column, so there is no relational way
+ * to ask this; the rows carrying one are read back and matched in memory. The
+ * set is bounded by the tenant's own connectors, and only those that actually
+ * have an array are loaded.
+ */
+const countFeedReferences = async (tariffs, scopedCompanyId) => {
+    const counts = new Map();
+    const byUid = new Map();
+    // Distinct connectors that reach ANY tariff. Summing the per-tariff counts
+    // would multiply-count: one connector referencing seven tariffs is still
+    // one priced connector, not seven.
+    const pricedConnectorIds = new Set();
+
+    for (const t of tariffs) {
+        counts.set(t.id, 0);
+        if (t.tariffUid) byUid.set(String(t.tariffUid), t.id);
+    }
+
+    const scope = scopedCompanyId
+        ? { chargePoint: { location: { companyId: scopedCompanyId } } }
+        : {};
+
+    // Relational links count as priced too, not just feed-supplied ids.
+    const linked = await prisma.connector.findMany({
+        where: { tariffId: { not: null }, ...scope },
+        select: { id: true }
+    });
+    linked.forEach((c) => pricedConnectorIds.add(c.id));
+
+    if (byUid.size === 0) {
+        return { counts, pricedConnectors: pricedConnectorIds.size };
+    }
+
+    const connectors = await prisma.connector.findMany({
+        where: { tariffIdsJson: { not: null }, ...scope },
+        select: { id: true, tariffIdsJson: true }
+    });
+
+    for (const conn of connectors) {
+        const ids = safeJsonParse(conn.tariffIdsJson);
+        if (!Array.isArray(ids)) continue;
+
+        // A connector referencing the same tariff twice still counts once.
+        const seen = new Set();
+        for (const raw of ids) {
+            const tariffId = byUid.get(String(raw).trim());
+            if (tariffId === undefined || seen.has(tariffId)) continue;
+            seen.add(tariffId);
+            counts.set(tariffId, (counts.get(tariffId) ?? 0) + 1);
+            pricedConnectorIds.add(conn.id);
+        }
+    }
+
+    return { counts, pricedConnectors: pricedConnectorIds.size };
+};
+
 // 1. GET ALL TARIFFS
 exports.getAllTariffs = async (req, res) => {
     try {
@@ -62,7 +114,28 @@ exports.getAllTariffs = async (req, res) => {
             orderBy: { id: 'desc' }
         });
 
-        res.json({ success: true, data: tariffs.map(buildTariffDetail) });
+        // A partner-synced connector references its tariffs by UID inside
+        // tariffIdsJson, not only through the relation. Counting just the
+        // relation reported every synced tariff as "unused" while the public
+        // feed was serving it, so count both and report the union.
+        const { counts, pricedConnectors } = await countFeedReferences(
+            tariffs,
+            isSuperAdmin ? null : parseInt(companyId, 10)
+        );
+
+        res.json({
+            success: true,
+            data: tariffs.map((t) => {
+                const detail = buildTariffDetail(t);
+                const viaFeed = counts.get(t.id) ?? 0;
+                return {
+                    ...detail,
+                    connectorsCount: Math.max(detail.connectorsCount, viaFeed),
+                    feedReferenceCount: viaFeed
+                };
+            }),
+            summary: { pricedConnectors }
+        });
     } catch (error) {
         console.error("Failed to fetch multi-tenant tariff matrix:", error);
         res.status(500).json({ success: false, message: "Failed to fetch tariffs" });
@@ -91,6 +164,12 @@ exports.getTariffById = async (req, res) => {
                         type: true,
                         standard: true,
                         status: true,
+                        // maxPowerKw was missing here, so the portal's tariff
+                        // viewer rendered every connector as "0 kW" - a figure
+                        // that was never in the response to begin with.
+                        maxPowerKw: true,
+                        format: true,
+                        powerType: true,
                         chargePoint: {
                             select: {
                                 hardwareId: true,
@@ -115,6 +194,9 @@ exports.getTariffById = async (req, res) => {
             type: c.type,
             standard: c.standard,
             status: c.status,
+            maxPowerKw: c.maxPowerKw,
+            format: c.format,
+            powerType: c.powerType,
             hardwareId: c.chargePoint?.hardwareId || null,
             locationId: c.chargePoint?.location?.id || null,
             locationName: c.chargePoint?.location?.name || null

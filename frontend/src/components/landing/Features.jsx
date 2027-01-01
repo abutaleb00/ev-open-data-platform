@@ -1,77 +1,121 @@
 'use client';
 
+import Link from 'next/link';
 import { Database, Terminal, ShieldCheck, ArrowUpRight } from 'lucide-react';
+
+const AUDIENCES = [
+    {
+        icon: Database,
+        eyebrow: 'Operators',
+        title: 'For charge point operators',
+        body: 'Add locations, EVSEs and connectors in minutes, set your tariffs, and watch status update live. Once approved, your network appears on the public feed — no separate publishing step.',
+        bullets: ['Guided location and EVSE forms', 'Tariffs with full price components', 'Photos and site directions'],
+        href: '/register',
+        cta: 'Set up your network',
+        accent: 'brand',
+    },
+    {
+        icon: Terminal,
+        eyebrow: 'Developers',
+        title: 'For developers and partners',
+        body: 'Pull a conformant OCPI 2.2.1 JSON feed straight into your map, app or routing engine. Generate a scoped API key from the dashboard and you are reading live data the same day.',
+        bullets: ['Standard OCPI objects and enums', 'Scoped, revocable API keys', 'Paginated, cacheable responses'],
+        href: '/open-data/docs',
+        cta: 'Explore the API',
+        accent: 'volt',
+    },
+    {
+        icon: ShieldCheck,
+        eyebrow: 'Administrators',
+        title: 'For platform administrators',
+        body: 'Every operator is fully isolated from every other. Review listings before they go public, track every change in an audit log, and manage access from a single console.',
+        bullets: ['Moderation queue for new sites', 'Immutable audit trail', 'Per-tenant access control'],
+        href: '/login',
+        cta: 'See the admin tools',
+        accent: 'ink',
+    },
+];
+
+const ACCENTS = {
+    brand: {
+        icon: 'bg-brand-50 text-brand-700 ring-brand-200',
+        eyebrow: 'text-brand-700',
+        hover: 'hover:border-brand-300',
+        dot: 'bg-brand-500',
+        link: 'group-hover:text-brand-700',
+    },
+    volt: {
+        icon: 'bg-volt-50 text-volt-700 ring-volt-200',
+        eyebrow: 'text-volt-700',
+        hover: 'hover:border-volt-300',
+        dot: 'bg-volt-500',
+        link: 'group-hover:text-volt-700',
+    },
+    ink: {
+        icon: 'bg-ink-100 text-ink-700 ring-ink-200',
+        eyebrow: 'text-ink-600',
+        hover: 'hover:border-ink-400',
+        dot: 'bg-ink-500',
+        link: 'group-hover:text-ink-900',
+    },
+};
 
 export default function Features() {
     return (
-        <section id="features" className="relative bg-white py-24">
-            <div className="max-w-7xl mx-auto px-6">
-            <div className="text-center max-w-3xl mx-auto mb-16 space-y-4">
-                <span className="text-sm font-medium text-slate-700 bg-slate-50 px-3 py-1.5 rounded-full border border-slate-200">
-                    Built for every role
-                </span>
-                <h2 className="text-3xl sm:text-4xl font-semibold text-slate-950 tracking-tight">
-                    One Platform, Three Ways to Use It
-                </h2>
-                <p className="text-base text-slate-600 leading-relaxed">
-                    Whether you run the hardware, build on top of the data, or oversee the whole network — everything lives in one place.
-                </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-
-                {/* 1. Infrastructure Operators */}
-                <div className="group relative bg-white p-8 rounded-3xl border border-slate-200/70 hover:border-[#FFAF00]/50 shadow-xs hover:shadow-xl hover:shadow-[#FFAF00]/[0.02] transition-all duration-300 flex flex-col justify-between overflow-hidden">
-                    <div className="space-y-5">
-                        <div className="h-12 w-12 bg-slate-950 text-[#FFAF00] rounded-2xl flex items-center justify-center shadow-2xs group-hover:scale-105 transition-transform">
-                            <Database size={22} strokeWidth={2.2} />
-                        </div>
-                        <h3 className="text-xl font-semibold text-slate-950 tracking-tight">For charge point operators</h3>
-                        <p className="text-[15px] text-slate-600 leading-relaxed">
-                            Add locations, EVSEs and connectors in minutes, set your tariffs, and watch status update live. Once approved, your network is instantly visible on the public feed — no extra publishing step.
-                        </p>
-                    </div>
-                    <div className="pt-6 mt-6 border-t border-slate-100 flex items-center justify-between text-sm font-medium text-slate-900 group-hover:text-amber-600 transition-colors">
-                        <span>Set Up Your Network</span>
-                        <ArrowUpRight size={14} strokeWidth={2.5} className="group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                    </div>
+        <section id="features" className="relative bg-white py-16 sm:py-20 lg:py-24">
+            <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
+                <div className="mx-auto max-w-2xl text-center">
+                    <span className="inline-flex items-center gap-2 rounded-full border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs font-semibold text-ink-600">
+                        Built for every role
+                    </span>
+                    <h2 className="mt-4 text-3xl font-bold tracking-tight text-ink-950 sm:text-4xl">
+                        One platform, three ways to use it
+                    </h2>
+                    <p className="mt-3 text-base leading-relaxed text-ink-600">
+                        Whether you run the hardware, build on top of the data, or oversee the whole
+                        network — everything lives in one place.
+                    </p>
                 </div>
 
-                {/* 2. Mobility Developers */}
-                <div className="group relative bg-white p-8 rounded-3xl border border-slate-200/70 hover:border-[#73CB44]/50 shadow-xs hover:shadow-xl hover:shadow-[#73CB44]/[0.02] transition-all duration-300 flex flex-col justify-between overflow-hidden">
-                    <div className="space-y-5">
-                        <div className="h-12 w-12 bg-slate-950 text-[#73CB44] rounded-2xl flex items-center justify-center shadow-2xs group-hover:scale-105 transition-transform">
-                            <Terminal size={22} strokeWidth={2.2} />
-                        </div>
-                        <h3 className="text-xl font-semibold text-slate-950 tracking-tight">For developers and partners</h3>
-                        <p className="text-[15px] text-slate-600 leading-relaxed">
-                            Pull a clean, OCPI-shaped JSON feed straight into your map, app or routing engine. Generate a scoped API key from your dashboard and you're reading live data in minutes.
-                        </p>
-                    </div>
-                    <div className="pt-6 mt-6 border-t border-slate-100 flex items-center justify-between text-sm font-medium text-slate-900 group-hover:text-emerald-600 transition-colors">
-                        <span>Explore the API</span>
-                        <ArrowUpRight size={14} strokeWidth={2.5} className="group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                    </div>
-                </div>
+                <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3 lg:gap-6">
+                    {AUDIENCES.map((item) => {
+                        const a = ACCENTS[item.accent];
+                        return (
+                            <Link
+                                prefetch={false}
+                                key={item.title}
+                                href={item.href}
+                                className={`group flex flex-col rounded-2xl border border-ink-200 bg-white p-6 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-lg sm:p-7 ${a.hover}`}
+                            >
+                                <span className={`flex h-12 w-12 items-center justify-center rounded-2xl ring-1 transition-transform group-hover:scale-105 ${a.icon}`}>
+                                    <item.icon size={22} strokeWidth={2.1} />
+                                </span>
 
-                {/* 3. Governance Control */}
-                <div className="group relative bg-white p-8 rounded-3xl border border-slate-200/70 hover:border-slate-400 shadow-xs hover:shadow-xl transition-all duration-300 flex flex-col justify-between overflow-hidden">
-                    <div className="space-y-5">
-                        <div className="h-12 w-12 bg-slate-950 text-slate-300 rounded-2xl flex items-center justify-center shadow-2xs group-hover:scale-105 transition-transform">
-                            <ShieldCheck size={22} strokeWidth={2.2} />
-                        </div>
-                        <h3 className="text-xl font-semibold text-slate-950 tracking-tight">For platform administrators</h3>
-                        <p className="text-[15px] text-slate-600 leading-relaxed">
-                            Every operator is fully isolated from every other. Review and approve new listings before they go public, track every change in an immutable audit log, and manage access at a glance.
-                        </p>
-                    </div>
-                    <div className="pt-6 mt-6 border-t border-slate-100 flex items-center justify-between text-sm font-medium text-slate-500 group-hover:text-slate-900 transition-colors">
-                        <span>See the Admin Tools</span>
-                        <ArrowUpRight size={14} strokeWidth={2.5} className="group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                    </div>
-                </div>
+                                <span className={`mt-5 text-[11px] font-bold uppercase tracking-[0.12em] ${a.eyebrow}`}>
+                                    {item.eyebrow}
+                                </span>
+                                <h3 className="mt-2 text-xl font-bold tracking-tight text-ink-950">{item.title}</h3>
+                                <p className="mt-3 text-[15px] leading-relaxed text-ink-600">{item.body}</p>
 
-            </div>
+                                <ul className="mt-5 space-y-2 pb-2">
+                                    {item.bullets.map((bullet) => (
+                                        <li key={bullet} className="flex items-center gap-2.5 text-sm text-ink-700">
+                                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${a.dot}`} />
+                                            {bullet}
+                                        </li>
+                                    ))}
+                                </ul>
+
+                                {/* mt-auto pins the CTA row to the card floor, so all three
+                                    cards line up however long their copy runs. */}
+                                <span className={`mt-auto flex items-center justify-between border-t border-ink-100 pt-5 text-sm font-bold text-ink-900 transition-colors ${a.link}`}>
+                                    {item.cta}
+                                    <ArrowUpRight size={16} strokeWidth={2.5} className="transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                                </span>
+                            </Link>
+                        );
+                    })}
+                </div>
             </div>
         </section>
     );

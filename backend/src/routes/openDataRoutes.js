@@ -1,150 +1,83 @@
 const express = require('express');
-const router = express.Router();
 
-const openDataController = require('../controllers/openDataController');
-const operatorSyncController = require('../controllers/operatorSyncController');
+const feed = require('../controllers/feedController');
+const apiKeys = require('../controllers/apiKeyController');
+const partner = require('../controllers/partnerIngestController');
+const metadata = require('../controllers/locationMetadataController');
+const telemetry = require('../controllers/telemetryController');
+const operatorSync = require('../controllers/operatorSyncController');
 
 const { protect, verifyPartnerApiKey } = require('../middlewares/authMiddleware');
 const { checkLocationsGate, checkTariffsGate } = require('../middlewares/maintenanceInterceptor');
 const { feedRateLimiter, logApiRequest } = require('../middlewares/requestTracker');
 
-// Defensive fallback wrapper to prevent router crashes if middleware loading fails
-const safeMw = (mw, name) => {
-    if (typeof mw === 'function') return mw;
-    console.warn(`[Warning] Route middleware '${name}' is not a function (received ${typeof mw}). Bypassing.`);
-    return (req, res, next) => next();
-};
+const router = express.Router();
 
-// ------------------------------------------------------
-// 1. PUBLIC UNSECURED DATA OPEN STREAMS (RATE LIMITED)
-// ------------------------------------------------------
-// Scoped to a single host (operator) by reference ID only - there is no
-// unscoped "give me everything" route. A request with no or an unknown
-// host reference ID resolves to 404, never a bulk dump.
+// ---------------------------------------------------------------------------
+// 1. Public OCPI 2.2.1 feeds (rate limited, logged)
+// ---------------------------------------------------------------------------
+// Scoped to a single host by reference ID. There is no unscoped "give me
+// everything" route - an unknown reference ID is a 404, never a bulk dump.
 router.get(
     '/public/location/:operatorReferenceId',
-    safeMw(feedRateLimiter, 'feedRateLimiter'),
-    safeMw(logApiRequest, 'logApiRequest'),
-    safeMw(checkLocationsGate, 'checkLocationsGate'),
-    safeMw(openDataController.getPublicLocationsByHost, 'getPublicLocationsByHost')
+    feedRateLimiter,
+    logApiRequest,
+    checkLocationsGate,
+    feed.getPublicLocationsByHost
 );
 
 router.get(
     '/public/tariff/:operatorReferenceId',
-    safeMw(checkTariffsGate, 'checkTariffsGate'),
-    safeMw(openDataController.getPublicTariffsByHost, 'getPublicTariffsByHost')
+    feedRateLimiter,
+    logApiRequest,
+    checkTariffsGate,
+    feed.getPublicTariffsByHost
 );
 
+// Aggregate counters for what the feeds above already expose. Counts only -
+// see feedController.getPublicStats for why that's safe to serve openly.
+router.get('/public/stats', feed.getPublicStats);
 
-// ------------------------------------------------------
-// 2. EXTERNAL PARTNER DATA INGESTION & DELTA UPDATES
-// ------------------------------------------------------
-router.post(
-    '/sync-operator',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(operatorSyncController.syncOperatorData, 'syncOperatorData')
-);
+// The controlled vocabularies behind every enum in the feeds. Public and
+// cacheable: it's the published spec, not tenant data.
+router.get('/vocabularies', feed.getVocabularies);
 
-router.post(
-    '/sync-tariffs',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(operatorSyncController.syncOperatorTariffs, 'syncOperatorTariffs')
-);
+// ---------------------------------------------------------------------------
+// 2. Partner ingestion and delta updates (x-api-key)
+// ---------------------------------------------------------------------------
+router.post('/sync-operator', verifyPartnerApiKey, operatorSync.syncOperatorData);
+router.post('/sync-tariffs', verifyPartnerApiKey, operatorSync.syncOperatorTariffs);
+router.post('/sync-operator-login', verifyPartnerApiKey, operatorSync.syncOperatorLogin);
+router.post('/ingest', verifyPartnerApiKey, partner.ingestExternalData);
 
-router.post(
-    '/sync-operator-login',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(operatorSyncController.syncOperatorLogin, 'syncOperatorLogin')
-);
+router.patch('/external/locations/:id', verifyPartnerApiKey, partner.patchExternalLocation);
+router.patch('/external/locations/:locationId/evses/:evseId', verifyPartnerApiKey, partner.patchExternalEvse);
+router.patch('/external/evses/:evseId/connectors/:connectorId', verifyPartnerApiKey, partner.patchExternalConnector);
 
-router.post(
-    '/ingest',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(openDataController.ingestExternalData, 'ingestExternalData')
-);
+// ---------------------------------------------------------------------------
+// 3. Portal editing, previews and compliance (JWT)
+// ---------------------------------------------------------------------------
+router.patch('/location/:id/metadata', protect, metadata.updateLocationMetadata);
 
-router.patch(
-    '/external/locations/:id',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(openDataController.patchExternalLocation, 'patchExternalLocation')
-);
+router.get('/preview/feed', protect, feed.getDashboardFeedPreview);
+router.get('/preview/tariffs', protect, feed.getDashboardTariffsPreview);
 
-router.patch(
-    '/external/locations/:locationId/evses/:evseId',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(openDataController.patchExternalEvse, 'patchExternalEvse')
-);
+router.get('/compliance', protect, feed.getComplianceOverview);
+router.get('/compliance/:id', protect, feed.getLocationCompliance);
 
-router.patch(
-    '/external/evses/:evseId/connectors/:connectorId',
-    safeMw(verifyPartnerApiKey, 'verifyPartnerApiKey'),
-    safeMw(openDataController.patchExternalConnector, 'patchExternalConnector')
-);
+// Everything the site editor needs in one call - stored values, the operator's
+// tariffs, and the compliance report.
+router.get('/location/:id/editor', protect, feed.getLocationEditor);
 
+router.get('/admin/traffic-metrics', protect, telemetry.getTrafficMetrics);
+router.get('/admin/rate-limit-telemetry', protect, telemetry.getRateLimitTelemetry);
 
-// ------------------------------------------------------
-// 3. ADMIN EDITABLE PORTAL DATA UPDATES & METRICS
-// ------------------------------------------------------
-router.patch(
-    '/location/:id/metadata',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.updateLocationMetadata, 'updateLocationMetadata')
-);
-
-router.get(
-    '/admin/traffic-metrics',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.getTrafficMetrics, 'getTrafficMetrics')
-);
-
-router.get(
-    '/admin/rate-limit-telemetry',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.getRateLimitTelemetry, 'getRateLimitTelemetry')
-);
-
-
-// ------------------------------------------------------
-// 4. SECURED INTERNAL DASHBOARD PREVIEWS (NO RATE LIMIT)
-// ------------------------------------------------------
-router.get(
-    '/preview/feed',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.getDashboardFeedPreview, 'getDashboardFeedPreview')
-);
-
-router.get(
-    '/preview/tariffs',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.getDashboardTariffsPreview, 'getDashboardTariffsPreview')
-);
-
-
-// ------------------------------------------------------
-// 5. PRIVATE DEVELOPER CREDENTIAL MANAGEMENT
-// ------------------------------------------------------
-router.get(
-    '/keys',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.getCompanyKeys, 'getCompanyKeys')
-);
-
-router.post(
-    '/keys',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.generateApiKey, 'generateApiKey')
-);
-
-router.patch(
-    '/keys/:id',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.updateApiKeyFlags, 'updateApiKeyFlags')
-);
-
-router.delete(
-    '/keys/:id',
-    safeMw(protect, 'protect'),
-    safeMw(openDataController.revokeApiKey, 'revokeApiKey')
-);
+// ---------------------------------------------------------------------------
+// 4. Partner credential management (JWT)
+// ---------------------------------------------------------------------------
+router.get('/keys', protect, apiKeys.getCompanyKeys);
+router.post('/keys', protect, apiKeys.generateApiKey);
+router.patch('/keys/:id', protect, apiKeys.updateApiKeyFlags);
+router.delete('/keys/:id', protect, apiKeys.revokeApiKey);
 
 module.exports = router;

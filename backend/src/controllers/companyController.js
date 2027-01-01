@@ -1,9 +1,5 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
-
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+const prisma = require('../config/prisma');
+const { getClientIp } = require('../core/http');
 
 // 1. READ ALL: Return company registry enriched with operator logo, website, and owner metadata
 exports.getAllCompanies = async (req, res) => {

@@ -1,9 +1,9 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
+const { getClientIp } = require('../core/http');
 
 // Helper Function: Construct NodeMailer Production SSL Transport & Dispatch Branded HTML Template
 const sendVerificationEmail = async (targetEmail, firstName, companyName, activationLink) => {
@@ -81,26 +81,6 @@ const sendVerificationEmail = async (targetEmail, firstName, companyName, activa
         subject: `[ACTION REQUIRED] Activate your EV Operator Network - ${companyName}`,
         html: htmlTemplate,
     });
-};
-
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    // 1. Check for standard forwarded headers (useful behind multi-tier proxies)
-    const forwardedFor = req.headers['x-forwarded-for'];
-    if (forwardedFor) {
-        // Splitting avoids picking up internal proxy hops; returns the real user origin IP
-        const ips = forwardedFor.split(',').map(ip => ip.trim());
-        if (ips[0] && ips[0] !== '::1' && ips[0] !== '127.0.0.1') {
-            return ips[0];
-        }
-    }
-
-    // 2. Check alternative proxy origin tracking header keys
-    if (req.headers['x-real-ip']) return req.headers['x-real-ip'].trim();
-    if (req.headers['cf-connecting-ip']) return req.headers['cf-connecting-ip'].trim();
-
-    // 3. Fallback to basic connection socket options
-    return req.ip || req.socket.remoteAddress || '0.0.0.0';
 };
 
 // 1. SELF-REGISTRATION ROOT: Onboard user into an unverified state

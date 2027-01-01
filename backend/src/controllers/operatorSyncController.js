@@ -1,5 +1,4 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { resolveOperatorCompany } = require('../utils/resolveOperatorCompany');
@@ -7,10 +6,7 @@ const { pruneOperatorInfrastructure } = require('../utils/wipeOperatorInfrastruc
 const { touchCompany } = require('../utils/touchCompany');
 const { extractEnergyPrice } = require('../utils/ocpiTariff');
 const { applyIfProvided } = require('../utils/protectedFieldMerge');
-
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+const { getClientIp } = require('../core/http');
 
 // MAIN SYNC OPERATOR CONTROLLER
 //
@@ -300,6 +296,29 @@ exports.syncOperatorData = async (req, res) => {
                         status: (connPayload.status || 'AVAILABLE').toUpperCase(),
                         tariffIdsJson: connPayload.tariff_ids ? JSON.stringify(connPayload.tariff_ids) : null
                     };
+
+                    // Resolve the payload's tariff_ids against this company's own
+                    // tariffs and link the first match relationally. Without this
+                    // the ids sat in tariffIdsJson as opaque strings: the feed
+                    // echoed them happily, but the portal could not find a price
+                    // for the connector and every tariff showed as "unused"
+                    // despite being referenced. The full array is still stored -
+                    // OCPI allows several - this just gives the portal one to
+                    // read a price from.
+                    if (Array.isArray(connPayload.tariff_ids) && connPayload.tariff_ids.length > 0) {
+                        const wanted = connPayload.tariff_ids.map((t) => String(t).trim()).filter(Boolean);
+                        const matches = wanted.length
+                            ? await prisma.tariff.findMany({
+                                where: { companyId: company.id, tariffUid: { in: wanted } },
+                                select: { id: true, tariffUid: true }
+                            })
+                            : [];
+
+                        // Keep the payload's own ordering rather than the database's.
+                        const byUid = new Map(matches.map((t) => [t.tariffUid, t.id]));
+                        const firstMatch = wanted.map((uid) => byUid.get(uid)).find((id) => id !== undefined);
+                        connData.tariffId = firstMatch ?? null;
+                    }
 
                     if (connector) {
                         connector = await prisma.connector.update({

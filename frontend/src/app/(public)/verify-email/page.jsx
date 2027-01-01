@@ -1,97 +1,106 @@
 'use client';
 
-import { useState, useEffect, Suspense } from 'react';
-import { useSearchParams, useRouter } from 'next/navigation';
+import { Suspense, useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import Link from 'next/link';
+import { AlertCircle, ArrowRight, CheckCircle2, Zap } from 'lucide-react';
+
 import api from '@/lib/axios';
 import BrandLoader from '@/components/BrandLoader';
-import { CheckCircle2, AlertCircle, ArrowRight } from 'lucide-react';
-import Link from 'next/link';
+import { Button, Card, CardBody } from '@/components/ui';
 
-// --- 1. CORE LOGIC COMPONENT ---
-// Extract everything using useSearchParams() into this isolated sub-module
 function VerifyEmailContent() {
     const searchParams = useSearchParams();
-    const router = useRouter();
-    const token = searchParams.get('token'); // Safely pulled inside Suspense boundary context
+    const token = searchParams.get('token');
 
-    const [status, setStatus] = useState('verifying'); // 'verifying' | 'success' | 'error'
+    const [status, setStatus] = useState('verifying');
     const [message, setMessage] = useState('');
 
     useEffect(() => {
-        const confirmTokenVerification = async () => {
-            if (!token) {
-                setStatus('error');
-                setMessage('Verification token parameters missing from URL string structure.');
-                return;
-            }
+        if (!token) {
+            setStatus('error');
+            setMessage('This link is missing its verification code. Use the link from your email exactly as it was sent.');
+            return;
+        }
 
-            try {
-                const response = await api.get(`/auth/verify-email?token=${token}`);
-                if (response.data.success) {
+        api.get(`/auth/verify-email?token=${token}`)
+            .then((response) => {
+                if (response.data?.success) {
                     setStatus('success');
-                    setMessage('Your operator workspace access profile is fully activated.');
+                    setMessage('Your account is active. A platform administrator still needs to approve your company before you can publish data.');
                 }
-            } catch (error) {
+            })
+            .catch((error) => {
                 setStatus('error');
-                setMessage(error.response?.data?.message || 'Token signature expired or invalid.');
-            }
-        };
-
-        confirmTokenVerification();
+                setMessage(error.response?.data?.message || 'That link has expired or has already been used.');
+            });
     }, [token]);
 
+    const heading = {
+        verifying: 'Checking your link',
+        success: 'Your account is active',
+        error: 'We could not verify that link'
+    }[status];
+
     return (
-        <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full text-center space-y-6">
-            <div className="w-14 h-14 mx-auto rounded-full flex items-center justify-center relative">
-                {status === 'verifying' && <BrandLoader size="md" />}
-                {status === 'success' && (
-                    <>
-                        <div className="absolute inset-0 bg-emerald-50 rounded-full" />
-                        <CheckCircle2 size={28} className="text-emerald-500 relative z-10" />
-                    </>
-                )}
-                {status === 'error' && (
-                    <>
-                        <div className="absolute inset-0 bg-rose-50 rounded-full" />
-                        <AlertCircle size={28} className="text-rose-600 relative z-10" />
-                    </>
-                )}
-            </div>
+        <Card className="w-full max-w-md">
+            <CardBody className="space-y-5 text-center">
+                <div className="flex justify-center">
+                    {status === 'verifying' && <BrandLoader size="md" />}
+                    {status === 'success' && (
+                        <span className="flex h-14 w-14 items-center justify-center rounded-full bg-volt-50 text-volt-600">
+                            <CheckCircle2 size={28} />
+                        </span>
+                    )}
+                    {status === 'error' && (
+                        <span className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-50 text-rose-600">
+                            <AlertCircle size={28} />
+                        </span>
+                    )}
+                </div>
 
-            <div className="space-y-1">
-                <h2 className="text-xl font-black text-slate-900 tracking-tight uppercase tracking-wider">
-                    {status === 'verifying' && 'Validating Token'}
-                    {status === 'success' && 'Account Activated'}
-                    {status === 'error' && 'Verification Failed'}
-                </h2>
-                <p className="text-xs text-slate-500 font-semibold leading-relaxed px-4">
-                    {message || 'Synchronizing digital token vectors with secure database nodes...'}
-                </p>
-            </div>
+                <div className="space-y-1.5">
+                    <h1 className="text-xl font-semibold tracking-tight text-ink-900">{heading}</h1>
+                    <p className="text-sm leading-relaxed text-ink-500">
+                        {message || 'One moment while we confirm your verification link.'}
+                    </p>
+                </div>
 
-            {status !== 'verifying' && (
-                <Link prefetch={false}
-                    href="/login"
-                    className="w-full flex cursor-pointer justify-center items-center py-2.5 px-4 rounded-xl text-xs font-black uppercase tracking-wider text-white bg-slate-900 hover:bg-slate-800 transition-colors shadow-sm"
-                >
-                    <span>Proceed to Sign In</span>
-                    <ArrowRight size={14} className="ml-2" />
-                </Link>
-            )}
-        </div>
+                {status !== 'verifying' && (
+                    <div className="space-y-2">
+                        <Link prefetch={false} href="/login" className="btn btn-primary w-full">
+                            Go to sign in
+                            <ArrowRight size={15} />
+                        </Link>
+                        {status === 'error' && (
+                            <p className="text-xs text-ink-500">
+                                Still stuck? Ask your platform administrator to send a fresh invitation.
+                            </p>
+                        )}
+                    </div>
+                )}
+            </CardBody>
+        </Card>
     );
 }
 
-// --- 2. DEFAULT EXPORTED WRAPPER GATEWAY ---
-// Next.js targets this signature. Wrapping in Suspense fixes the compilation bailout exception!
 export default function VerifyEmailPage() {
     return (
-        <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-4">
+        <div className="flex min-h-screen w-full flex-col items-center justify-center gap-6 bg-ink-50 p-4">
+            <Link prefetch={false} href="/" className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-ink-950 text-brand-500">
+                    <Zap size={15} strokeWidth={2.5} fill="currentColor" />
+                </span>
+                <span className="text-sm font-semibold text-ink-900">EV Data Hub</span>
+            </Link>
+
             <Suspense
                 fallback={
-                    <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-xl max-w-sm w-full text-center space-y-4">
-                        <BrandLoader label="Initializing Security Boundaries" />
-                    </div>
+                    <Card className="w-full max-w-md">
+                        <CardBody className="flex justify-center py-10">
+                            <BrandLoader size="md" label="Loading" />
+                        </CardBody>
+                    </Card>
                 }
             >
                 <VerifyEmailContent />

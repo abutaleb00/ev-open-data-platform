@@ -1,790 +1,397 @@
-'use client';
+﻿'use client';
 
-import { useState, useEffect } from 'react';
-import api from '@/lib/axios';
-import { useAuthStore } from '@/store/authStore';
-import BrandLoader from '@/components/BrandLoader';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
-    MapPin, Edit2, Trash2, X, Globe, Eye,
-    AlertCircle, CheckCircle2, Clock, Coffee,
-    Building2, Navigation, Info, Upload, Image as ImageIcon,
-    Zap, ExternalLink, Calendar, Hash, ShieldCheck, Copy, Check
+    Building2, Check, CheckCircle2, Clock, Copy, Eye, Image as ImageIcon,
+    MapPin, PencilLine, Trash2, Zap
 } from 'lucide-react';
 
-export default function LocationsPage() {
+import api from '@/lib/axios';
+import { useAuthStore } from '@/store/authStore';
+import {
+    Badge, Button, Card, ComplianceScore, ConfirmDialog, DataTable,
+    EmptyState, LoadingBlock, PageHeader, SearchInput, Segmented,
+    StatGrid, StatTile, Toolbar, useToast, toastApiError
+} from '@/components/ui';
+
+const STATUS_FILTERS = [
+    { value: '', label: 'All' },
+    { value: 'approved', label: 'Published' },
+    { value: 'pending', label: 'Awaiting approval' }
+];
+
+export default function SitesPage() {
     const { user } = useAuthStore();
+    const toast = useToast();
 
-    // Data States
     const [locations, setLocations] = useState([]);
-    const [companies, setCompanies] = useState([]);
+    const [complianceById, setComplianceById] = useState({});
     const [loading, setLoading] = useState(true);
-
-    // Modal Control States
-    const [modalMode, setModalMode] = useState(null); // 'create', 'edit', 'delete', 'details'
-    const [selectedLoc, setSelectedLoc] = useState(null);
-    const [activeTab, setActiveTab] = useState('overview'); // 'overview', 'media', 'infrastructure'
-
-    // File Handling (used by the "Add location" create form only)
-    const [selectedFiles, setSelectedFiles] = useState([]);
-
-    // Feedback Modals
-    const [statusModal, setStatusModal] = useState({ show: false, type: 'success', message: '' });
-    const [searchQuery, setSearchString] = useState('');
+    const [search, setSearch] = useState('');
     const [statusFilter, setStatusFilter] = useState('');
-    const [copiedRefId, setCopiedRefId] = useState(null);
 
-    // Form State
-    const [formData, setFormData] = useState({
-        name: '', address: '', postcode: '', latitude: '', longitude: '', amenities: '',
-        companyId: '', isApproved: false, city: '', state: '', countryCode: 'GB',
-        partyId: 'CEV', countryISO: 'GBR', parkingType: 'UNKNOWN', timeZone: 'Europe/London'
-    });
-    const [submitting, setSubmitting] = useState(false);
+    const [pendingDelete, setPendingDelete] = useState(null);
+    const [deleting, setDeleting] = useState(false);
+    const [copiedRef, setCopiedRef] = useState(null);
 
-    const fetchData = async () => {
+    const isSuperAdmin = user?.role === 'SUPER_ADMIN';
+
+    const fetchLocations = useCallback(async () => {
         setLoading(true);
         try {
-            const queryParams = new URLSearchParams();
-            if (searchQuery) queryParams.append('search', searchQuery);
-            if (statusFilter) queryParams.append('status', statusFilter);
+            const params = new URLSearchParams();
+            if (search.trim()) params.append('search', search.trim());
+            if (statusFilter) params.append('status', statusFilter);
 
-            const [locResponse, compResponse] = await Promise.all([
-                api.get(`/locations?${queryParams.toString()}`),
-                api.get('/companies')
-            ]);
-
-            if (locResponse.data.success) setLocations(locResponse.data.data);
-            if (compResponse.data.success) setCompanies(compResponse.data.data);
+            const response = await api.get(`/locations?${params.toString()}`);
+            if (response.data?.success) setLocations(response.data.data);
         } catch (error) {
-            console.error("Failed to fetch location pools", error);
+            toastApiError(toast, error, 'Could not load your sites.');
         } finally {
             setLoading(false);
         }
-    };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [search, statusFilter]);
 
     useEffect(() => {
-        const delayDebounce = setTimeout(() => {
-            fetchData();
-        }, 300);
-        return () => clearTimeout(delayDebounce);
-    }, [searchQuery, statusFilter]);
+        const timer = setTimeout(fetchLocations, 300);
+        return () => clearTimeout(timer);
+    }, [fetchLocations]);
 
+    // Data quality is fetched once alongside the list so every row can show
+    // its score without the user having to open each site to discover there is
+    // a problem with it.
     useEffect(() => {
-        fetchData();
+        api.get('/open-data/compliance')
+            .then((res) => {
+                const byId = {};
+                for (const row of res.data?.data?.locations || []) byId[row.id] = row;
+                setComplianceById(byId);
+            })
+            .catch(() => setComplianceById({}));
     }, []);
 
-    const handleCopyRefId = async (refId) => {
+    const copyReference = async (reference) => {
         try {
-            await navigator.clipboard.writeText(refId);
-            setCopiedRefId(refId);
-            setTimeout(() => setCopiedRefId((current) => (current === refId ? null : current)), 1500);
-        } catch (error) {
-            console.error("Failed to copy host reference ID", error);
+            await navigator.clipboard.writeText(reference);
+            setCopiedRef(reference);
+            setTimeout(() => setCopiedRef((v) => (v === reference ? null : v)), 1500);
+        } catch (_) {
+            toast.error('Could not copy', 'Your browser blocked clipboard access.');
         }
     };
 
-    const handleFileChange = (e) => {
-        setSelectedFiles(Array.from(e.target.files));
-    };
-
-    const openModal = (mode, loc = null) => {
-        setModalMode(mode);
-        setSelectedLoc(loc);
-        setSelectedFiles([]);
-        setActiveTab('overview');
-
-        if (!loc) {
-            setFormData({
-                name: '', address: '', postcode: '', latitude: '', longitude: '', amenities: '',
-                companyId: user?.role === 'SUPER_ADMIN' ? '' : (user?.companyId || ''),
-                isApproved: false, city: '', state: '', countryCode: 'GB', partyId: 'CEV',
-                countryISO: 'GBR', parkingType: 'UNKNOWN', timeZone: 'Europe/London'
-            });
-        }
-    };
-
-    const closeModal = () => {
-        setModalMode(null);
-        setSelectedLoc(null);
-        setSelectedFiles([]);
-        setExistingImages([]);
-    };
-
-    const handleSave = async (e) => {
-        e.preventDefault();
-
-        const lat = parseFloat(formData.latitude);
-        const lng = parseFloat(formData.longitude);
-        if (isNaN(lat) || lat < -90 || lat > 90 || isNaN(lng) || lng < -180 || lng > 180) {
-            setStatusModal({
-                show: true,
-                type: 'error',
-                message: 'Validation Error: Latitude (-90 to 90) or Longitude (-180 to 180) is invalid.'
-            });
-            return;
-        }
-
-        setSubmitting(true);
-        const dataWrapper = new FormData();
-        Object.keys(formData).forEach(key => {
-            dataWrapper.append(key, formData[key]);
-        });
-
-        selectedFiles.forEach(file => {
-            dataWrapper.append('images', file);
-        });
-
+    const confirmDelete = async () => {
+        setDeleting(true);
         try {
-            const config = { headers: { 'Content-Type': 'multipart/form-data' } };
-
-            if (modalMode === 'create') {
-                await api.post('/locations', dataWrapper, config);
-            }
-            fetchData();
-            closeModal();
-            setStatusModal({
-                show: true,
-                type: 'success',
-                message: 'Location data synchronized successfully.'
-            });
+            await api.delete(`/locations/${pendingDelete.id}`);
+            toast.success('Site deleted', `"${pendingDelete.name}" and its charge points were removed.`);
+            setPendingDelete(null);
+            setDetailsFor(null);
+            fetchLocations();
         } catch (error) {
-            setStatusModal({
-                show: true,
-                type: 'error',
-                message: error.response?.data?.message || 'Failed to save location parameters.'
-            });
+            toastApiError(toast, error, 'Could not delete that site.');
         } finally {
-            setSubmitting(false);
+            setDeleting(false);
         }
     };
 
-    const handleDelete = async () => {
-        setSubmitting(true);
-        try {
-            await api.delete(`/locations/${selectedLoc.id}`);
-            fetchData();
-            closeModal();
-            setStatusModal({
-                show: true,
-                type: 'success',
-                message: 'Location container and media assets purged.'
-            });
-        } catch (error) {
-            setStatusModal({
-                show: true,
-                type: 'error',
-                message: error.response?.data?.message || 'Failed to delete location.'
-            });
-        } finally {
-            setSubmitting(false);
-        }
-    };
+    // Counted from the rows on screen rather than a separate query, so the
+    // tiles can't disagree with the table underneath them.
+    const summary = useMemo(() => {
+        const published = locations.filter((l) => l.isApproved).length;
+        const chargePoints = locations.reduce(
+            (sum, l) => sum + (l.chargePointsCount ?? l.chargePoints?.length ?? 0),
+            0
+        );
+        const withPhotos = locations.filter((l) => (l.images?.length ?? 0) > 0).length;
 
-    return (
-        <div className="space-y-6 max-w-7xl mx-auto relative select-none pb-12">
+        const scored = locations
+            .map((l) => complianceById[l.id]?.score)
+            .filter((s) => typeof s === 'number');
+        const averageScore = scored.length
+            ? Math.round(scored.reduce((a, b) => a + b, 0) / scored.length)
+            : null;
+        const needsWork = locations.filter((l) => {
+            const report = complianceById[l.id];
+            return report && (report.errorCount > 0 || report.status === 'blocked');
+        }).length;
 
-            {/* Top Banner */}
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
-                <div className="flex items-center space-x-4">
-                    <div className="p-3.5 bg-emerald-50 rounded-xl text-emerald-600 border border-emerald-100 shadow-2xs">
-                        <MapPin size={24} strokeWidth={2.5} />
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-semibold text-slate-950 tracking-tight">Locations</h2>
-                        <p className="text-sm text-slate-500 mt-1">Places where your chargers are installed.</p>
-                    </div>
+        return {
+            total: locations.length,
+            published,
+            pending: locations.length - published,
+            chargePoints,
+            withPhotos,
+            averageScore,
+            needsWork,
+            scoredCount: scored.length
+        };
+    }, [locations, complianceById]);
+
+    const columns = [
+        {
+            key: 'name',
+            header: 'Site',
+            render: (loc) => (
+                <div className="min-w-0">
+                    <p className="table-cell-strong truncate">{loc.name}</p>
+                    <p className="truncate text-xs text-ink-500">{loc.address}</p>
                 </div>
-
-                {/* Location creation from the portal is paused for now - intentionally hidden. */}
-            </div>
-
-            {/* Filter Bar */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex flex-col sm:flex-row items-center gap-4">
-                <div className="relative w-full sm:flex-1">
-                    <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchString(e.target.value)}
-                        className="w-full pl-4 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white text-xs font-semibold focus:outline-none text-slate-800 focus:ring-2 focus:ring-emerald-500/10 placeholder-slate-400"
-                        placeholder="Search by name, city, or postcode"
-                    />
+            )
+        },
+        {
+            key: 'place',
+            header: 'Town',
+            hideBelow: 'sm',
+            render: (loc) => (
+                <div className="min-w-0">
+                    <p className="truncate text-ink-700">{loc.city || '—'}</p>
+                    <p className="font-mono text-xs text-ink-400">{loc.postcode}</p>
                 </div>
-                <div className="w-full sm:w-48">
-                    <select
-                        value={statusFilter}
-                        onChange={(e) => setStatusFilter(e.target.value)}
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-none focus:bg-white cursor-pointer"
-                    >
-                        <option value="">All Statuses</option>
-                        <option value="approved">Live on the feed</option>
-                        <option value="pending">Waiting for approval</option>
-                    </select>
-                </div>
-            </div>
-
-            {/* Loading / empty states (shared by both layouts below) */}
-            {loading ? (
-                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 py-16">
-                    <BrandLoader label="Loading locations" />
-                </div>
-            ) : locations.length === 0 ? (
-                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 py-16 text-center text-slate-500">
-                    <Building2 size={36} className="mx-auto mb-3 text-slate-300" strokeWidth={1.5} />
-                    <p className="text-sm font-medium text-slate-900">No locations yet</p>
-                </div>
-            ) : (
-                <>
-                    {/* Mobile card list (below md) */}
-                    <div className="md:hidden space-y-3">
-                        {locations.map((loc) => (
-                            <div key={loc.id} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 space-y-3">
-                                <div className="flex items-start justify-between gap-3">
-                                    <div className="min-w-0">
-                                        <p className="text-sm font-extrabold text-slate-900 truncate">{loc.name}</p>
-                                        <p className="text-xs font-semibold text-slate-400 truncate">{loc.address}{loc.city ? `, ${loc.city}` : ''}</p>
-                                        <p className="text-[10px] font-mono font-bold text-slate-400 mt-0.5">#{loc.locationUid || loc.id}</p>
-                                    </div>
-                                    {loc.isApproved ? (
-                                        <span className="shrink-0 text-emerald-700 border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 rounded-full flex items-center text-[10px] font-black">
-                                            <CheckCircle2 size={11} className="mr-1" /> Live
-                                        </span>
-                                    ) : (
-                                        <span className="shrink-0 text-amber-700 border border-amber-200 bg-amber-50 px-2.5 py-0.5 rounded-full flex items-center text-[10px] font-black">
-                                            <Clock size={11} className="mr-1" /> Waiting
-                                        </span>
-                                    )}
-                                </div>
-
-                                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 border-t border-slate-100 pt-2.5">
-                                    <span className="flex items-center gap-1.5 min-w-0">
-                                        <Building2 size={12} className="text-emerald-600 shrink-0" />
-                                        <span className="truncate">{loc.operator?.name || loc.companyName || '—'}</span>
-                                    </span>
-                                    <span className="shrink-0 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600">
-                                        {loc.chargePointsCount ?? loc.chargePoints?.length ?? 0} EVSEs
-                                    </span>
-                                </div>
-
-                                <div className="grid grid-cols-2 gap-2 pt-1">
-                                    <button onClick={() => openModal('details', loc)} className="flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold bg-slate-50 border border-slate-200 text-slate-600 cursor-pointer">
-                                        <Eye size={13} /> View
-                                    </button>
-                                    <a href={`/locations/enrich?id=${loc.id}`} className="flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold bg-emerald-50 border border-emerald-100 text-emerald-700 cursor-pointer">
-                                        <Edit2 size={13} /> Edit
-                                    </a>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-
-                    {/* Desktop table (md and up) */}
-                    <div className="hidden md:block bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                        <div className="overflow-x-auto">
-                            <table className="min-w-full divide-y divide-slate-200">
-                                <thead className="bg-slate-50/70">
-                                    <tr>
-                                        <th scope="col" className="px-6 py-4 text-left text-[11px] font-black text-slate-500 uppercase tracking-wider">Site & UID</th>
-                                        <th scope="col" className="px-6 py-4 text-left text-[11px] font-black text-slate-500 uppercase tracking-wider">Location / City</th>
-                                        <th scope="col" className="hidden xl:table-cell px-6 py-4 text-left text-[11px] font-black text-slate-500 uppercase tracking-wider">Operator / Host ID</th>
-                                        <th scope="col" className="hidden xl:table-cell px-6 py-4 text-center text-[11px] font-black text-slate-500 uppercase tracking-wider">Media</th>
-                                        <th scope="col" className="hidden lg:table-cell px-6 py-4 text-center text-[11px] font-black text-slate-500 uppercase tracking-wider">EVSEs</th>
-                                        <th scope="col" className="px-6 py-4 text-left text-[11px] font-black text-slate-500 uppercase tracking-wider">Status</th>
-                                        <th scope="col" className="px-6 py-4 text-right text-[11px] font-black text-slate-500 uppercase tracking-wider">Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="bg-white divide-y divide-slate-100">
-                                    {locations.map((loc) => (
-                                        <tr key={loc.id} className="hover:bg-slate-50/50 transition-colors group">
-                                            <td className="px-6 py-4 whitespace-nowrap">
-                                                <div className="flex flex-col">
-                                                    <span className="text-sm font-extrabold text-slate-900">{loc.name}</span>
-                                                    <div className="flex items-center space-x-2 mt-0.5">
-                                                        <span className="text-[10px] font-mono font-bold text-slate-400">#{loc.locationUid || loc.id}</span>
-                                                        <span className="text-xs font-semibold text-slate-400">{loc.address}</span>
-                                                    </div>
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap">
-                                                <div className="text-xs font-extrabold text-slate-700 capitalize">
-                                                    {loc.city || '—'} <span className="text-[10px] font-bold text-slate-400 font-mono uppercase">({loc.countryISO})</span>
-                                                    <div className="text-[10px] font-mono text-slate-400 font-semibold">{loc.postcode}</div>
-                                                </div>
-                                            </td>
-                                            <td className="hidden xl:table-cell px-6 py-4 whitespace-nowrap">
-                                                <div className="flex flex-col">
-                                                    <div className="flex items-center text-xs font-extrabold text-slate-800">
-                                                        <Building2 size={13} className="mr-2 text-emerald-600 shrink-0" />
-                                                        {loc.operator?.name || loc.companyName || '—'}
-                                                    </div>
-                                                    {loc.operatorReferenceId ? (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleCopyRefId(loc.operatorReferenceId)}
-                                                            title="Copy host reference ID"
-                                                            className="mt-1 inline-flex items-center gap-1.5 w-fit px-1.5 py-0.5 rounded-md bg-slate-50 border border-slate-200 hover:bg-slate-100 hover:border-slate-300 transition-colors cursor-pointer group/copy"
-                                                        >
-                                                            <span className="text-[10px] font-mono font-bold text-slate-500">{loc.operatorReferenceId}</span>
-                                                            {copiedRefId === loc.operatorReferenceId ? (
-                                                                <Check size={10} className="text-emerald-600 shrink-0" />
-                                                            ) : (
-                                                                <Copy size={10} className="text-slate-400 group-hover/copy:text-slate-600 shrink-0" />
-                                                            )}
-                                                        </button>
-                                                    ) : (
-                                                        <span className="mt-1 text-[10px] font-semibold text-slate-300 italic">No host ID assigned</span>
-                                                    )}
-                                                </div>
-                                            </td>
-                                            <td className="hidden xl:table-cell px-6 py-4 whitespace-nowrap text-center">
-                                                {loc.images && loc.images.length > 0 ? (
-                                                    <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[10px] font-black bg-amber-50 text-amber-800 border border-amber-200">
-                                                        <ImageIcon size={11} />
-                                                        <span>{loc.images.length} Photos</span>
-                                                    </span>
-                                                ) : (
-                                                    <span className="text-xs font-bold text-slate-400 italic">No Media</span>
-                                                )}
-                                            </td>
-                                            <td className="hidden lg:table-cell px-6 py-4 whitespace-nowrap text-center">
-                                                <span className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                                                    {loc.chargePointsCount ?? loc.chargePoints?.length ?? 0} EVSEs
-                                                </span>
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap">
-                                                {loc.isApproved ? (
-                                                    <span className="text-emerald-700 border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 rounded-full flex items-center text-[10px] font-black w-max">
-                                                        <CheckCircle2 size={11} className="mr-1" /> Live
-                                                    </span>
-                                                ) : (
-                                                    <span className="text-amber-700 border border-amber-200 bg-amber-50 px-2.5 py-0.5 rounded-full flex items-center text-[10px] font-black w-max">
-                                                        <Clock size={11} className="mr-1" /> Waiting
-                                                    </span>
-                                                )}
-                                            </td>
-                                            <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                                                <div className="flex items-center justify-end space-x-1">
-                                                    <button onClick={() => openModal('details', loc)} className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer" title="View details">
-                                                        <Eye size={15} />
-                                                    </button>
-                                                    <a href={`/locations/enrich?id=${loc.id}`} className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer" title="Edit">
-                                                        <Edit2 size={15} />
-                                                    </a>
-                                                </div>
-                                            </td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </>
-            )}
-
-            {/* Modals Container */}
-            {modalMode && (
-                <div className="fixed inset-0 z-40 flex items-center justify-center p-4 animate-in fade-in duration-150">
-                    <div className="fixed inset-0 bg-slate-950/40 backdrop-blur-xs transition-opacity" onClick={closeModal}></div>
-
-                    <div className="relative bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden border border-slate-200 animate-in zoom-in-95 duration-200 z-50">
-
-                        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
-                            <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider">
-                                {modalMode === 'create' && 'Add new location'}
-                                {modalMode === 'details' && 'View details'}
-                                {modalMode === 'delete' && 'Delete location'}
-                            </h3>
-                            <button onClick={closeModal} className="text-slate-400 hover:text-slate-700 hover:bg-slate-100 p-1 rounded-lg transition-colors cursor-pointer">
-                                <X size={16} strokeWidth={2.5} />
-                            </button>
-                        </div>
-
-                        {/* Details Modal (Tabbed Drawer) */}
-                        {modalMode === 'details' && selectedLoc && (
-                            <div className="p-6 space-y-6 max-h-[80vh] overflow-y-auto">
-
-                                {/* Header */}
-                                <div className="flex items-start justify-between border-b border-slate-100 pb-4">
-                                    <div>
-                                        <h3 className="text-lg font-black text-slate-900">{selectedLoc.name}</h3>
-                                        <p className="text-xs text-slate-500 font-medium mt-0.5">{selectedLoc.address}, {selectedLoc.postcode}</p>
-                                        <span className="text-[10px] font-mono font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md mt-2 inline-block">
-                                            UID: {selectedLoc.locationUid}
-                                        </span>
-                                    </div>
-                                    <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${selectedLoc.isApproved ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-700 border-amber-200'
-                                        }`}>
-                                        {selectedLoc.isApproved ? 'Broadcast Live' : 'Pending Approval'}
-                                    </span>
-                                </div>
-
-                                {/* Tabs Navigation */}
-                                <div className="flex border-b border-slate-100 gap-4">
-                                    <button
-                                        onClick={() => setActiveTab('overview')}
-                                        className={`pb-2 text-xs font-black uppercase tracking-wider cursor-pointer border-b-2 transition-all ${activeTab === 'overview' ? 'border-emerald-600 text-emerald-600' : 'border-transparent text-slate-400'
-                                            }`}
-                                    >
-                                        Overview & Metadata
-                                    </button>
-                                    <button
-                                        onClick={() => setActiveTab('media')}
-                                        className={`pb-2 text-xs font-black uppercase tracking-wider cursor-pointer border-b-2 transition-all ${activeTab === 'media' ? 'border-emerald-600 text-emerald-600' : 'border-transparent text-slate-400'
-                                            }`}
-                                    >
-                                        Media Assets ({selectedLoc.images?.length || 0})
-                                    </button>
-                                    <button
-                                        onClick={() => setActiveTab('infrastructure')}
-                                        className={`pb-2 text-xs font-black uppercase tracking-wider cursor-pointer border-b-2 transition-all ${activeTab === 'infrastructure' ? 'border-emerald-600 text-emerald-600' : 'border-transparent text-slate-400'
-                                            }`}
-                                    >
-                                        Hardware EVSEs ({selectedLoc.chargePoints?.length || 0})
-                                    </button>
-                                </div>
-
-                                {/* TAB 1: OVERVIEW */}
-                                {activeTab === 'overview' && (
-                                    <div className="space-y-4 text-xs">
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                                <span className="text-[9px] font-black uppercase text-slate-400">City / Region</span>
-                                                <p className="font-bold text-slate-800 mt-0.5">{selectedLoc.city || 'N/A'}, {selectedLoc.state || ''} ({selectedLoc.countryISO})</p>
-                                            </div>
-                                            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                                <span className="text-[9px] font-black uppercase text-slate-400">Operator Entity</span>
-                                                <p className="font-bold text-slate-800 mt-0.5">{selectedLoc.operator?.name || selectedLoc.companyName}</p>
-                                            </div>
-                                            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                                <span className="text-[9px] font-black uppercase text-slate-400">Coordinates</span>
-                                                <p className="font-mono font-bold text-slate-800 mt-0.5">{selectedLoc.latitude}, {selectedLoc.longitude}</p>
-                                            </div>
-                                            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                                <span className="text-[9px] font-black uppercase text-slate-400">Parking Lot Type</span>
-                                                <p className="font-bold text-slate-800 mt-0.5">{selectedLoc.parkingType}</p>
-                                            </div>
-                                        </div>
-
-                                        {selectedLoc.amenities && selectedLoc.amenities.length > 0 && (
-                                            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                                                <span className="text-[9px] font-black uppercase text-slate-400 block mb-1">Amenities Tags</span>
-                                                <div className="flex flex-wrap gap-1">
-                                                    {selectedLoc.amenities.map((item, idx) => (
-                                                        <span key={idx} className="px-2 py-0.5 bg-white border border-slate-200 rounded-md text-[10px] font-bold text-slate-700">
-                                                            {item}
-                                                        </span>
-                                                    ))}
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
-                                )}
-
-                                {/* TAB 2: MEDIA ASSETS */}
-                                {activeTab === 'media' && (
-                                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                                        {selectedLoc.images && selectedLoc.images.length > 0 ? (
-                                            selectedLoc.images.map((img) => (
-                                                <div key={img.id} className="relative aspect-video rounded-xl border border-slate-200 overflow-hidden bg-slate-100">
-                                                    <img src={img.url} alt="Site asset" className="w-full h-full object-cover" />
-                                                </div>
-                                            ))
-                                        ) : (
-                                            <p className="col-span-full text-center text-slate-400 text-xs py-8">No image files uploaded for this location.</p>
-                                        )}
-                                    </div>
-                                )}
-
-                                {/* TAB 3: INFRASTRUCTURE EVSEs */}
-                                {activeTab === 'infrastructure' && (
-                                    <div className="space-y-3">
-                                        {selectedLoc.chargePoints && selectedLoc.chargePoints.length > 0 ? (
-                                            selectedLoc.chargePoints.map((cp) => (
-                                                <div key={cp.id} className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-                                                    <div className="flex items-center justify-between text-xs font-bold">
-                                                        <span className="font-mono text-slate-900">{cp.hardwareId}</span>
-                                                        <span className="px-2 py-0.5 rounded text-[10px] uppercase font-black bg-emerald-100 text-emerald-800">
-                                                            {cp.status}
-                                                        </span>
-                                                    </div>
-                                                    <div className="text-[11px] text-slate-500">
-                                                        Connectors: {cp.connectors?.map(c => `${c.standard} (${c.maxPowerKw}kW)`).join(', ')}
-                                                    </div>
-                                                </div>
-                                            ))
-                                        ) : (
-                                            <p className="text-center text-slate-400 text-xs py-8">No EVSE charge points registered to this site.</p>
-                                        )}
-                                    </div>
-                                )}
-
-                                <div className="pt-4 border-t border-slate-100 space-y-3">
-                                    <div className="flex items-center justify-between gap-3">
-                                        <a href={`/locations/enrich?id=${selectedLoc.id}`} className="text-xs font-bold text-amber-700 hover:text-amber-800 cursor-pointer inline-flex items-center gap-1.5">
-                                            <Edit2 size={13} /> Edit this location →
-                                        </a>
-                                        <button onClick={closeModal} className="px-5 py-2 bg-slate-900 text-white font-black text-xs uppercase tracking-wider rounded-xl hover:bg-slate-800 cursor-pointer">
-                                            Close
-                                        </button>
-                                    </div>
-                                    <div className="flex justify-end">
-                                        <button
-                                            type="button"
-                                            onClick={() => openModal('delete', selectedLoc)}
-                                            className="text-[11px] font-semibold text-slate-400 hover:text-rose-600 cursor-pointer transition-colors"
-                                        >
-                                            Delete this location
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        )}
-
-                        {/* Form Area (Create) */}
-                        {modalMode === 'create' && (
-                            <form onSubmit={handleSave} className="p-6 space-y-4 max-h-[75vh] overflow-y-auto">
-
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    <div>
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1.5">Operator Network Domain</label>
-                                        {user?.role === 'SUPER_ADMIN' ? (
-                                            <select
-                                                required
-                                                value={formData.companyId}
-                                                onChange={(e) => setFormData({ ...formData, companyId: e.target.value })}
-                                                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:bg-white focus:border-slate-400 outline-none transition-all cursor-pointer"
-                                            >
-                                                <option value="" disabled>Select operator...</option>
-                                                {companies.map(c => (
-                                                    <option key={c.id} value={c.id}>{c.name}</option>
-                                                ))}
-                                            </select>
-                                        ) : (
-                                            <input
-                                                type="text"
-                                                disabled
-                                                value={companies.find(c => c.id === user?.companyId)?.name || 'Account Association'}
-                                                className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-500 cursor-not-allowed outline-none"
-                                            />
-                                        )}
-                                    </div>
-
-                                    <div>
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1.5">Site Placement Name</label>
-                                        <input
-                                            type="text" required
-                                            value={formData.name}
-                                            onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 outline-none transition-all"
-                                            placeholder="e.g. Spencer Dock Hub"
-                                        />
-                                    </div>
-                                </div>
-
-                                <div className="grid grid-cols-3 gap-4">
-                                    <div className="col-span-2">
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1.5">Physical Address</label>
-                                        <input
-                                            type="text" required
-                                            value={formData.address}
-                                            onChange={(e) => setFormData({ ...formData, address: e.target.value })}
-                                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:bg-white focus:border-slate-400 outline-none transition-all"
-                                            placeholder="Humber Quays, Wellington Street"
-                                        />
-                                    </div>
-                                    <div className="col-span-1">
-                                        <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1.5">Postal Code</label>
-                                        <input
-                                            type="text" required
-                                            value={formData.postcode}
-                                            onChange={(e) => setFormData({ ...formData, postcode: e.target.value })}
-                                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-800 focus:bg-white focus:border-slate-400 outline-none transition-all uppercase"
-                                            placeholder="HU1 2BQ"
-                                        />
-                                    </div>
-                                </div>
-
-                                {/* Upload Control */}
-                                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2">
-                                    <label className="block text-[11px] font-black uppercase tracking-wider text-slate-500 flex items-center">
-                                        <Upload size={13} className="mr-1.5 text-emerald-600 shrink-0" /> Site Physical Images
-                                    </label>
-                                    <input
-                                        type="file"
-                                        multiple
-                                        accept="image/*"
-                                        onChange={handleFileChange}
-                                        className="w-full text-xs font-semibold text-slate-500 file:mr-4 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-black file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100 cursor-pointer transition-colors"
-                                    />
-                                </div>
-
-                                {/* OCPI Geographic Metadata */}
-                                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-4">
-                                    <p className="text-[10px] font-black tracking-widest text-indigo-600 uppercase flex items-center"><Info size={12} className="mr-1 shrink-0" /> OCPI Geographic Vectors</p>
-
-                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">City</label>
-                                            <input
-                                                type="text" required placeholder="Hull"
-                                                value={formData.city}
-                                                onChange={(e) => setFormData({ ...formData, city: e.target.value })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">State / Region</label>
-                                            <input
-                                                type="text" placeholder="Optional"
-                                                value={formData.state}
-                                                onChange={(e) => setFormData({ ...formData, state: e.target.value })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Parking Type</label>
-                                            <select
-                                                value={formData.parkingType}
-                                                onChange={(e) => setFormData({ ...formData, parkingType: e.target.value })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none cursor-pointer"
-                                            >
-                                                <option value="UNKNOWN">UNKNOWN</option>
-                                                <option value="ON_STREET">ON STREET</option>
-                                                <option value="OFF_STREET">OFF STREET</option>
-                                                <option value="PARKING_GARAGE">GARAGE</option>
-                                                <option value="MALL_PARKING">MALL LOT</option>
-                                            </select>
-                                        </div>
-                                    </div>
-
-                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Party ID</label>
-                                            <input
-                                                type="text" placeholder="CEV"
-                                                value={formData.partyId}
-                                                onChange={(e) => setFormData({ ...formData, partyId: e.target.value.toUpperCase() })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl font-mono uppercase text-xs font-semibold text-slate-800 outline-none"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Country Code</label>
-                                            <input
-                                                type="text" placeholder="GB"
-                                                value={formData.countryCode}
-                                                onChange={(e) => setFormData({ ...formData, countryCode: e.target.value.toUpperCase() })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl font-mono uppercase text-xs font-semibold text-slate-800 outline-none"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Country (ISO-3)</label>
-                                            <input
-                                                type="text" placeholder="GBR"
-                                                value={formData.countryISO}
-                                                onChange={(e) => setFormData({ ...formData, countryISO: e.target.value.toUpperCase() })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl font-mono uppercase text-xs font-semibold text-slate-800 outline-none"
-                                            />
-                                        </div>
-                                    </div>
-
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Latitude</label>
-                                            <input
-                                                type="number" step="any" required
-                                                value={formData.latitude}
-                                                onChange={(e) => setFormData({ ...formData, latitude: e.target.value })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl font-mono text-xs font-semibold text-slate-800 outline-none"
-                                                placeholder="53.738360"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Longitude</label>
-                                            <input
-                                                type="number" step="any" required
-                                                value={formData.longitude}
-                                                onChange={(e) => setFormData({ ...formData, longitude: e.target.value })}
-                                                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl font-mono text-xs font-semibold text-slate-800 outline-none"
-                                                placeholder="-0.338320"
-                                            />
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div className="flex space-x-3 pt-4 border-t border-slate-100 mt-6">
-                                    <button type="button" onClick={closeModal} className="flex-1 py-2 border border-slate-200 text-slate-700 text-xs font-bold uppercase tracking-wider rounded-xl hover:bg-slate-50 transition-colors cursor-pointer">
-                                        Cancel
-                                    </button>
-                                    <button type="submit" disabled={submitting} className="flex-1 py-2 bg-slate-900 text-white text-xs font-black uppercase tracking-wider rounded-xl hover:bg-slate-800 transition-all shadow-sm cursor-pointer">
-                                        {submitting ? 'Synchronizing...' : 'Commit Site Changes'}
-                                    </button>
-                                </div>
-                            </form>
-                        )}
-
-                        {/* Delete Confirmation */}
-                        {modalMode === 'delete' && selectedLoc && (
-                            <div className="p-6 space-y-6">
-                                <div className="flex flex-col items-center text-center space-y-3">
-                                    <div className="h-14 w-14 bg-rose-50 rounded-full flex items-center justify-center text-rose-600 shadow-inner">
-                                        <AlertCircle size={26} />
-                                    </div>
-                                    <div>
-                                        <h4 className="text-base font-black text-slate-900">Erase Location Node?</h4>
-                                        <p className="text-xs text-slate-400 mt-2 max-w-sm font-semibold leading-relaxed">
-                                            Warning: You are requesting erasure execution on: <span className="text-slate-800 font-black">"{selectedLoc.name}"</span>.
-                                        </p>
-                                    </div>
-                                </div>
-                                <div className="flex space-x-3 pt-4 border-t border-slate-100">
-                                    <button onClick={closeModal} className="flex-1 py-2 border border-slate-200 text-slate-700 text-xs font-bold uppercase tracking-wider rounded-xl hover:bg-slate-50 transition-colors cursor-pointer">Cancel</button>
-                                    <button onClick={handleDelete} disabled={submitting} className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-black uppercase tracking-wider rounded-xl transition-all shadow-md cursor-pointer">
-                                        {submitting ? 'Dropping...' : 'Confirm Erasure'}
-                                    </button>
-                                </div>
-                            </div>
-                        )}
-
-                    </div>
-                </div>
-            )}
-
-
-            {/* Notification Toast */}
-            {statusModal.show && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-in fade-in duration-200">
-                    <div className="fixed inset-0 bg-slate-950/20 backdrop-blur-3xs" onClick={() => setStatusModal({ ...statusModal, show: false })}></div>
-                    <div className="relative bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-sm w-full p-6 text-center space-y-4 animate-in zoom-in-95 duration-200">
-                        <div className="w-14 h-14 mx-auto rounded-full flex items-center justify-center relative">
-                            {statusModal.type === 'success' ? (
-                                <>
-                                    <div className="absolute inset-0 bg-emerald-50 rounded-full animate-pulse" />
-                                    <CheckCircle2 size={32} className="text-emerald-500 relative z-10" />
-                                </>
-                            ) : (
-                                <>
-                                    <div className="absolute inset-0 bg-rose-50 rounded-full animate-pulse" />
-                                    <AlertCircle size={32} className="text-rose-600 relative z-10" />
-                                </>
-                            )}
-                        </div>
-                        <div className="space-y-1">
-                            <h4 className="text-sm font-black text-slate-900 tracking-tight uppercase tracking-wider">
-                                {statusModal.type === 'success' ? 'Database Mutated' : 'Validation Halt'}
-                            </h4>
-                            <p className="text-xs text-slate-500 font-semibold leading-relaxed px-2">
-                                {statusModal.message}
-                            </p>
-                        </div>
+            )
+        },
+        {
+            key: 'operator',
+            header: 'Operator',
+            hideBelow: 'lg',
+            render: (loc) => (
+                <div className="min-w-0">
+                    <p className="flex items-center gap-1.5 truncate text-ink-700">
+                        <Building2 size={13} className="shrink-0 text-ink-400" />
+                        {loc.operator?.name || loc.companyName || '—'}
+                    </p>
+                    {loc.operatorReferenceId ? (
                         <button
                             type="button"
-                            onClick={() => setStatusModal({ ...statusModal, show: false })}
-                            className={`w-full py-2 text-xs font-black uppercase tracking-wider rounded-xl text-white shadow-2xs transition-colors cursor-pointer ${statusModal.type === 'success' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'}`}
+                            onClick={() => copyReference(loc.operatorReferenceId)}
+                            title="Copy this operator's feed reference"
+                            className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-ink-200 bg-ink-50 px-1.5 py-0.5 transition-colors hover:border-ink-300"
                         >
-                            Acknowledge
+                            <span className="font-mono text-xs text-ink-500">{loc.operatorReferenceId}</span>
+                            {copiedRef === loc.operatorReferenceId
+                                ? <Check size={10} className="text-volt-600" />
+                                : <Copy size={10} className="text-ink-400" />}
                         </button>
-                    </div>
+                    ) : (
+                        <span className="text-xs text-ink-400">No feed reference</span>
+                    )}
                 </div>
+            )
+        },
+        {
+            key: 'units',
+            header: 'Units',
+            align: 'center',
+            hideBelow: 'md',
+            width: '5rem',
+            render: (loc) => (
+                <Badge tone="neutral">
+                    <Zap size={11} />
+                    {loc.chargePointsCount ?? loc.chargePoints?.length ?? 0}
+                </Badge>
+            )
+        },
+        {
+            key: 'photos',
+            header: 'Photos',
+            align: 'center',
+            hideBelow: 'lg',
+            width: '5.5rem',
+            render: (loc) =>
+                loc.images?.length > 0
+                    ? <Badge tone="brand"><ImageIcon size={11} />{loc.images.length}</Badge>
+                    : <span className="text-xs text-ink-400">None</span>
+        },
+        {
+            key: 'quality',
+            header: 'Data quality',
+            hideBelow: 'md',
+            width: '9rem',
+            render: (loc) => {
+                const report = complianceById[loc.id];
+                if (!report) return <span className="text-xs text-ink-400">—</span>;
+                return (
+                    <div className="flex items-center gap-2">
+                        <ComplianceScore score={report.score} status={report.status} size={30} />
+                        <div className="min-w-0 text-xs">
+                            {report.errorCount > 0
+                                ? <span className="text-rose-600">{report.errorCount} to fix</span>
+                                : report.warningCount > 0
+                                    ? <span className="text-orange-600">{report.warningCount} to review</span>
+                                    : <span className="text-volt-700">Clean</span>}
+                        </div>
+                    </div>
+                );
+            }
+        },
+        {
+            key: 'status',
+            header: 'Feed',
+            render: (loc) =>
+                loc.isApproved
+                    ? <Badge tone="success" icon={CheckCircle2}>Published</Badge>
+                    : <Badge tone="warning" icon={Clock}>Awaiting</Badge>
+        },
+        {
+            key: 'actions',
+            header: '',
+            align: 'right',
+            width: '8rem',
+            render: (loc) => (
+                <div className="flex items-center justify-end gap-1">
+                    {/* Full page rather than a modal - a site has photos, charge
+                        points, opening hours and its feed record, which is more
+                        than a dialog should hold, and it gives the view its own
+                        shareable URL. */}
+                    <Link
+                        prefetch={false}
+                        href={`/locations/view?id=${loc.id}`}
+                        className="btn btn-ghost btn-sm btn-icon"
+                        aria-label={`View ${loc.name}`}
+                    >
+                        <Eye size={15} />
+                    </Link>
+                    <Link
+                        prefetch={false}
+                        href={`/locations/enrich?id=${loc.id}`}
+                        className="btn btn-secondary btn-sm"
+                    >
+                        <PencilLine size={13} />
+                        Edit
+                    </Link>
+                    {isSuperAdmin && (
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            icon={Trash2}
+                            className="text-ink-400 hover:text-rose-600"
+                            onClick={() => setPendingDelete(loc)}
+                            aria-label={`Delete ${loc.name}`}
+                        />
+                    )}
+                </div>
+            )
+        }
+    ];
+
+    return (
+        <>
+            <PageHeader
+                title="Sites"
+                description="Every place where your charge points are installed, and how complete each one's open data is."
+                icon={MapPin}
+                meta={
+                    !loading && (
+                        <>
+                            <Badge tone="neutral">{summary.total} total</Badge>
+                            <Badge tone="success" dot>{summary.published} published</Badge>
+                            {summary.pending > 0 && <Badge tone="warning" dot>{summary.pending} awaiting approval</Badge>}
+                        </>
+                    )
+                }
+            />
+
+            {!loading && locations.length > 0 && (
+                <StatGrid columns={4} className="mb-5">
+                    <StatTile
+                        label="Sites on the feed"
+                        value={summary.published}
+                        icon={MapPin}
+                        tone="brand"
+                        hint={summary.pending > 0
+                            ? `${summary.pending} awaiting approval`
+                            : 'all published'}
+                    />
+                    <StatTile
+                        label="Charge points"
+                        value={summary.chargePoints}
+                        icon={Zap}
+                        tone="neutral"
+                        hint={`across ${summary.total} ${summary.total === 1 ? 'site' : 'sites'}`}
+                    />
+                    <StatTile
+                        label="Sites with photos"
+                        value={`${summary.withPhotos}/${summary.total}`}
+                        icon={ImageIcon}
+                        tone={summary.withPhotos === summary.total ? 'success' : 'warning'}
+                        hint="drivers find the bays faster"
+                    />
+                    <StatTile
+                        label="Average data quality"
+                        value={summary.averageScore === null ? '—' : `${summary.averageScore}/100`}
+                        icon={CheckCircle2}
+                        tone={
+                            summary.averageScore === null ? 'neutral'
+                                : summary.averageScore >= 80 ? 'success'
+                                    : summary.averageScore >= 50 ? 'warning' : 'danger'
+                        }
+                        hint={summary.needsWork > 0
+                            ? `${summary.needsWork} need${summary.needsWork === 1 ? 's' : ''} fixing`
+                            : 'nothing to fix'}
+                    />
+                </StatGrid>
             )}
+
+            <Card>
+                <Toolbar>
+                    <SearchInput
+                        value={search}
+                        onChange={setSearch}
+                        placeholder="Search by name, town or postcode"
+                        className="w-full lg:max-w-sm"
+                    />
+                    <Segmented value={statusFilter} onChange={setStatusFilter} options={STATUS_FILTERS} />
+                </Toolbar>
+
+                {loading ? (
+                    <LoadingBlock label="Loading sites" />
+                ) : (
+                    <DataTable
+                        columns={columns}
+                        rows={locations}
+                        empty={
+                            <EmptyState
+                                icon={MapPin}
+                                title={search || statusFilter ? 'No sites match that' : 'No sites yet'}
+                                description={
+                                    search || statusFilter
+                                        ? 'Try a different search or clear the filter.'
+                                        : 'Sites appear here once they are synced from your systems or added by an administrator.'
+                                }
+                            />
+                        }
+                    />
+                )}
+            </Card>
+
+            <ConfirmDialog
+                open={Boolean(pendingDelete)}
+                onClose={() => setPendingDelete(null)}
+                onConfirm={confirmDelete}
+                loading={deleting}
+                title="Delete this site?"
+                confirmLabel="Delete site"
+                message={
+                    <>
+                        <p>
+                            <span className="font-medium text-ink-900">{pendingDelete?.name}</span> will be deleted,
+                            along with every charge point, connector and photo attached to it.
+                        </p>
+                        <p className="mt-2">It disappears from the public feed immediately. This cannot be undone.</p>
+                    </>
+                }
+            />
+        </>
+    );
+}
+function Detail({ label, value, mono = false }) {
+    return (
+        <div className="rounded-lg border border-ink-200 bg-ink-50/60 px-3 py-2">
+            <dt className="text-xs font-medium text-ink-500">{label}</dt>
+            <dd className={`mt-0.5 text-sm text-ink-900 ${mono ? 'font-mono' : ''}`}>{value || '—'}</dd>
         </div>
     );
 }

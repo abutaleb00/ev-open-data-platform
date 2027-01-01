@@ -8,6 +8,7 @@ router.use(protect);
 
 // 2. Route definitions
 router.get('/', connectorController.getAllConnectors);
+router.get('/:id', connectorController.getConnectorById);
 router.post('/', connectorController.createConnector);
 router.put('/:id', connectorController.updateConnector);
 router.delete('/:id', connectorController.deleteConnector);

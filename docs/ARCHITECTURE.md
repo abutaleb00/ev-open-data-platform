@@ -6,8 +6,8 @@ The EV Open Data Platform is a multi-tenant SaaS for EV Charge Point Operators (
 
 - **Operators** (`Company` records, `COMPANY_ADMIN` / `STAFF` users) manage their own `Location` → `ChargePoint` (EVSE) → `Connector` inventory and `Tariff` pricing through a Next.js admin portal.
 - **Super Admins** (`SUPER_ADMIN` role, no `companyId`) oversee every tenant: approving companies, moderating submissions, configuring platform-wide rate limiting and maintenance gates, and viewing traffic/audit telemetry.
-- **The public** consumes an OCPI-flavored open-data feed of approved locations/EVSEs/tariffs, with no authentication.
-- **Partners** push data into the platform (register/update operator + station data) using per-company `ApiKey` credentials, and can also pull/patch individual records via the same key.
+- **The public** consumes a conformant **OCPI 2.2.1** open-data feed of approved locations/EVSEs/tariffs, with no authentication, scoped per operator.
+- **Partners** push data into the platform using per-company `ApiKey` credentials, and can patch individual records via the same key.
 
 ```
                          ┌─────────────────────────┐
@@ -19,116 +19,197 @@ The EV Open Data Platform is a multi-tenant SaaS for EV Charge Point Operators (
                                       │ HTTPS (Bearer JWT / cookies)
                                       ▼
         ┌────────────────────────────────────────────────────┐
-        │                Nginx / Reverse Proxy                │
+        │             Nginx / IIS ARR / Caddy                 │
         │        (adds X-Forwarded-For, TLS termination)      │
-        └────────────────────────┬─────────────────────────────┘
-                                  ▼
+        └────────────────────────┬────────────────────────────┘
+                                 ▼
         ┌────────────────────────────────────────────────────┐
-        │              Express 5 app (server.js)              │
-        │  trust proxy → helmet → globalRateLimiter → CORS →  │
-        │  body parsers → /uploads static → routers           │
-        └────────────────────────┬─────────────────────────────┘
-                                  ▼
+        │   server.js  — env validation, listen, shutdown     │
+        │   src/app.js — helmet → CORS → body parsers →       │
+        │                globalRateLimiter → /uploads →       │
+        │                src/routes/index.js → errorHandler   │
+        └────────────────────────┬────────────────────────────┘
+                                 ▼
         ┌────────────────────────────────────────────────────┐
-        │        Prisma Client (relationMode: "prisma")       │
-        └────────────────────────┬─────────────────────────────┘
-                                  ▼
+        │  src/ocpi/  — enums · normalize · serialize ·       │
+        │               compliance · envelope                 │
+        └────────────────────────┬────────────────────────────┘
+                                 ▼
+        ┌────────────────────────────────────────────────────┐
+        │  src/config/prisma.js — ONE shared PrismaClient     │
+        │          (relationMode: "prisma")                   │
+        └────────────────────────┬────────────────────────────┘
+                                 ▼
                          ┌──────────────────┐
-                         │   MySQL (single   │
-                         │   database)       │
+                         │   SQL Server      │
+                         │  (see §10)        │
                          └──────────────────┘
 ```
 
-Production deployment (inferred from the repo's `instruction` notes): app runs under **PM2** at `/var/www/evopen-api`, behind an **Nginx** reverse proxy, backed by a **MySQL** database (`EVChargePointDB`). The frontend is built via `next build` (`output: 'export'`) and the resulting static `frontend/out` bundle is served as static files (there is no Node server process for the frontend in production).
+Production deployment targets Windows Server: the API runs behind IIS with Application Request Routing (`deploy/iis/`), or via the Docker Compose stack (`docker-compose.yml`, Caddy + SQL Server). The frontend is built via `next build` (`output: 'export'`) and the resulting static `frontend/out` bundle is served as static files — there is no Node server process for the frontend in production.
 
-## 2. Request Lifecycle (Backend)
+## 2. Backend Layout
 
-Defined top-to-bottom in `backend/server.js`:
+```
+backend/
+  server.js                  process entry: env validation, listen, graceful shutdown
+  scripts/ocpi-selfcheck.js  offline OCPI conformance check (no DB, no server)
+  src/
+    app.js                   Express assembly — importable without binding a port
+    config/
+      env.js                 one validated view of the environment
+      prisma.js              the single shared PrismaClient for the process
+    core/
+      ApiError.js            thrown errors the error handler turns into responses
+      asyncHandler.js        promise-rejection forwarding
+      audit.js               audit-trail writer (failures never fail the action)
+      errorHandler.js        central error + 404 handling; never leaks internals
+      http.js                getClientIp, parseNumericId, parsePagination, safeJsonParse
+      respond.js             the { success, data, message } internal envelope
+    ocpi/                    see §3
+    controllers/
+    middlewares/
+    routes/index.js          the whole API surface, in one file
+    utils/
+```
 
-1. **`app.set('trust proxy', 1)`** — required so `req.ip` / `X-Forwarded-For` reflect the real client behind Nginx/Cloudflare, not the proxy's loopback address. This affects rate limiting, `RequestLog.ipAddress`, and `AuditLog.ipAddress` everywhere.
-2. **`helmet()`** — standard security headers, with `crossOriginResourcePolicy: 'cross-origin'` explicitly relaxed so the Next.js frontend (a different origin) can load images from `/uploads`.
-3. **`globalRateLimiter`** (`express-rate-limit`) — static 300 requests / 15 minutes per IP, applied to the whole `/api/` prefix. This is a coarse DoS/scrape guard independent of the platform's per-feature rate limiting (see §5).
-4. **Body parsers** — `express.json`/`express.urlencoded`, both capped at `10mb`.
-5. **CORS** — explicit allow-list (`allowedOrigins` array in `server.js`: production frontend domain + `localhost:3000` + `127.0.0.1:3000`), `credentials: true`. Requests with no `Origin` header (server-to-server, Postman) are allowed through unconditionally.
-6. **`/uploads` static file serving** — `express.static` over `backend/uploads`, publicly world-readable (location/charge-point images uploaded via `uploadMiddleware.js`, no auth check on read).
-7. **Route mounting** — everything under `/api/v1/...` (§4).
-8. **Fallback 404 handler** for unmatched routes.
-9. A **leftover dev-only route**, `GET /api/v1/charge-points-test`, dumps all `ChargePoint` rows unscoped and unauthenticated — should not exist in a deployed build (see `docs/GAP_ANALYSIS.md`).
+**Conventions that matter:**
 
-Per-request, most protected routes additionally pass through:
+- **Never call `new PrismaClient()`.** Import `src/config/prisma.js`. Before this was enforced, every controller constructed its own client — roughly 23 independent connection pools for one process, which accumulated further on every nodemon reload.
+- **Never read `process.env` from a controller.** Import `src/config/env.js`, which resolves and validates everything once at boot.
+- **Never leak an error to a client.** Throw an `ApiError` for anything the caller should see; everything else is logged server-side and answered with a generic 500 by `core/errorHandler.js`.
+- **No defensive middleware wrappers.** An earlier `safeMw()` helper replaced any middleware that resolved to `undefined` with a pass-through — which would silently remove a role check on an import typo. Routers now mount handlers directly, so a mistake crashes at boot instead.
 
-- **`authMiddleware.protect`** (`backend/src/middlewares/authMiddleware.js`) — extracts JWT from `Authorization: Bearer` header or a `token` cookie, verifies it, reloads the `User` (+ `company`) fresh from the DB on every request, and enforces account/company lifecycle state (`User.status === 'ACTIVE'`, `Company.status` must be `ACTIVE` unless the caller is `SUPER_ADMIN`, with a distinct 403 message for `PENDING` companies). Attaches the full `req.user` object (including `company`).
-- **`authMiddleware.restrictTo(...roles)`** — role allow-list, must run after `protect`.
-- **`authMiddleware.verifyPartnerApiKey`** — for partner/ingestion routes; validates `x-api-key` header against `ApiKey.key` (stored **in plaintext**), requires `isActive` and an `ACTIVE` parent company, attaches `req.partnerCompanyId`.
-- **`maintenanceInterceptor`** (`checkLocationsGate`, `checkTariffsGate`, `checkPortalGate`) — reads the single `SystemConfig` row (`findFirst()`) and short-circuits with `503 MAINTENANCE_PAUSED` if the relevant feed/portal has been toggled off by a Super Admin. `checkPortalGate` is defined but currently unused by any route.
+## 3. The OCPI 2.2.1 Layer (`src/ocpi/`)
 
-## 3. Multi-Tenancy Model
+Everything that enters or leaves the platform as OCPI goes through here. This is the single source of truth for the spec.
+
+| File | Responsibility |
+|---|---|
+| `enums.js` | The controlled vocabularies (status, capabilities, parking types, facilities, connector standards/formats/power types, parking restrictions, image categories/types, energy sources), plus an alias map for legacy spellings already in the database (`OFFLINE` → `INOPERATIVE`, `FAULT` → `OUTOFORDER`, `CCS` → `IEC_62196_T2_COMBO`, …). |
+| `normalize.js` | Total value coercers. Junk in, spec-legal value or `null` out — never throws. Handles `party_id` (exactly 3 chars), `country` (ISO alpha-3), coordinates (5–7 decimal places, as strings), `evse_id` (eMI3 `GB*ABC*E12345`), `max_voltage` (line-to-neutral for 3-phase), `max_electric_power` (watts, reconciled against V × A × phases), image type (format, not MIME), opening hours, energy mix, and `compact()` which drops empty optionals. |
+| `serialize.js` | Prisma row → OCPI object. One implementation shared by the public feed, the portal preview and the compliance audit, so what a host sees and what a consumer receives cannot drift. |
+| `compliance.js` | The same rules run in reverse: audits a Location and reports, in plain language, what is wrong and how to fix it. Drives the portal's data-quality screens. |
+| `envelope.js` | The OCPI response wrapper — `{ data, status_code, status_message, timestamp }` — plus the `X-Total-Count` / `X-Limit` / `Link` pagination headers. |
+
+**Why both a serializer and a compliance checker?** The serializer repairs what it can and omits what it can't, so the feed is always valid. That means a data-quality problem is invisible from the outside — `compliance.js` exists to make it visible from the inside.
+
+**Values are normalised on write as well as on read.** Partner sync, the admin portal, and the delta PATCH endpoints all coerce onto the vocabulary before storing, so the database accumulates spec-legal values instead of relying on the feed to repair them on every request.
+
+`npm run --prefix backend` is not wired for tests; run the conformance check directly:
+
+```
+node backend/scripts/ocpi-selfcheck.js
+```
+
+It builds a synthetic Location carrying every known defect class, serialises it, and asserts the published result — 62 assertions, no database required.
+
+## 4. Request Lifecycle (Backend)
+
+`server.js` validates the environment, primes the feed rate limiter from `SystemConfig`, then starts `src/app.js`, which composes:
+
+1. **`app.set('trust proxy', 1)`** — required so `req.ip` / `X-Forwarded-For` reflect the real client behind the reverse proxy. Affects rate limiting, `RequestLog.ipAddress` and `AuditLog.ipAddress` everywhere.
+2. **`helmet()`** — security headers, with `crossOriginResourcePolicy: 'cross-origin'` relaxed so the frontend (a different origin) can load `/uploads` images.
+3. **CORS** — allow-list from `env.cors.allowedOrigins`, `credentials: true`, and `exposedHeaders` covering the OCPI pagination headers so a browser client can actually read them. Requests with no `Origin` (server-to-server, Postman) pass through.
+4. **Body parsers** — `express.json` / `express.urlencoded`, capped at `10mb`.
+5. **`globalRateLimiter`** — 300 requests / 15 minutes per IP across `/api/`, keyed by an IP with any IIS-ARR port suffix stripped.
+6. **`/uploads` static serving** over `backend/uploads`, world-readable.
+7. **`/api/v1` → `src/routes/index.js`.**
+8. **`notFoundHandler`** then **`errorHandler`**, always last.
+
+Per-request, protected routes additionally pass through:
+
+- **`authMiddleware.protect`** — JWT from `Authorization: Bearer` or a `token` cookie; reloads the `User` (+ `company`) from the DB on every request and enforces lifecycle state (`User.status === 'ACTIVE'`; `Company.status` must be `ACTIVE` unless the caller is `SUPER_ADMIN`).
+- **`authMiddleware.restrictTo(...roles)`** — role allow-list, after `protect`.
+- **`authMiddleware.verifyPartnerApiKey`** — validates the `x-api-key` header against the stored HMAC, requires `isActive` and an `ACTIVE` parent company, attaches `req.partnerCompanyId` and `req.isMasterKey`.
+- **`maintenanceInterceptor`** (`checkLocationsGate`, `checkTariffsGate`, `checkPortalGate`) — reads the singleton `SystemConfig` row and short-circuits with `503` when a Super Admin has taken that surface offline.
+
+## 5. Multi-Tenancy Model
 
 Tenancy root is `Company`. Two identifiers matter:
 
-- **`Company.id`** (internal PK) — used by the admin portal / internal API (`companyId` foreign keys on `User`, `Location`, `Tariff`, `ApiKey`).
-- **`Company.operatorReferenceId`** (nullable, unique) — the OCPI-style external identifier partners use when pushing/pulling data (`operatorSyncController`, traffic/audit tenant lookups keyed by this field for `SUPER_ADMIN`-less scoping in a couple of places).
+- **`Company.id`** — internal PK, used by the admin portal and internal API.
+- **`Company.operatorReferenceId`** — the external identifier partners use, and the path segment of the public feed URL.
 
-Standard scoping pattern in controllers (see `CLAUDE.md` for the canonical snippet): `isSuperAdmin ? {} : { companyId: ... }`, or the relation-walking equivalent for nested resources (`ChargePoint` → via `location.companyId`; `Connector` → via `chargePoint.location.companyId`; `Session` → via `connector.chargePoint.location.companyId`). `AuditLog` has no direct `companyId`, so it's scoped via `{ user: { companyId } }`.
+Standard scoping pattern: `isSuperAdmin ? {} : { companyId }`, or the relation-walking equivalent (`ChargePoint` → `location.companyId`; `Connector` → `chargePoint.location.companyId`; `Session` → `connector.chargePoint.location.companyId`). `AuditLog` has no `companyId`, so it is scoped via `{ user: { companyId } }`. `RequestLog` has only `operatorReferenceId`, so `telemetryController` resolves the caller's company to its reference first, and fails closed (an impossible filter) when the company has none.
 
-This pattern is applied correctly in `chargePointController`, `connectorController`, `tariffController`, `sessionController` (reads), `auditController`, `analyticsController`, `dashboardController`, and most of `openDataController`'s dashboard-facing endpoints. It is **missing or broken** in several places — see `docs/GAP_ANALYSIS.md` §1 for the ranked list; those are the highest-priority items in `docs/ROADMAP.md`.
+For mutating a record by ID: **fetch it, check ownership, then write.** Cross-tenant links are checked too, not just ownership of the record being written — attaching a `tariffId` to a connector verifies the tariff belongs to the same company.
 
-## 4. API Surface (all mounted under `/api/v1` in `server.js`)
+## 6. API Surface (all mounted under `/api/v1`, see `src/routes/index.js`)
 
-| Base path | Router file | Auth | Purpose |
-|---|---|---|---|
-| `/auth` | `authRoutes.js` | none | Register (company + admin), login, email verification |
-| `/companies` | `companyRoutes.js` | `protect` (+ `restrictTo`) | Company CRUD, self-service profile update |
-| `/locations` | `locationRoutes.js` | `protect` + `upload.array('images',5)` on writes | Location CRUD + image upload |
-| `/charge-points` | `chargePointRoutes.js` | `protect` | ChargePoint (EVSE) CRUD |
-| `/connectors` | `connectorRoutes.js` | `protect` | Connector CRUD |
-| `/tariffs` | `tariffRoutes.js` | `protect` + `restrictTo` | Tariff CRUD |
-| `/public` | `publicApiRoutes.js` | **none** | Legacy/duplicate unauthenticated OCPI-style dataset export (`GET /dataset`) |
-| `/admin/moderation` | `moderationRoutes.js` | `protect` + `restrictTo('SUPER_ADMIN')` | Approval queue, maintenance toggles, user activation override |
-| `/analytics` | `analyticsRoutes.js` | `protect` | Tenant-scoped overview stats (`GET /overview`) |
-| `/sessions` | `sessionRoutes.js` | `protect` | Live charging sessions & transaction history |
-| `/users` | `userRoutes.js` | `protect` | Self-service profile/password |
-| `/audit` | `auditRoutes.js` | `protect` | Paginated audit log viewer |
-| `/dashboard` | `dashboardRoutes.js` | `protect` | Aggregated dashboard metrics + 7-day chart |
-| `/open-data` | `openDataRoutes.js` | mixed (see below) | Public feed, partner ingestion/sync/patch, API key management, dashboard previews |
-| `/admin` | `adminRoutes.js` | `protect` + inline `SUPER_ADMIN` check | Platform-wide user/company status, global rate-limit config |
-
-### `/open-data` detail (the most security-sensitive router — `openDataController.js` + `operatorSyncController.js`)
-
-| Method & path | Middleware | Notes |
+| Base path | Auth | Purpose |
 |---|---|---|
-| `GET /feed` | `feedRateLimiter` → `logApiRequest` → `checkLocationsGate` | Public OCPI feed of approved locations/EVSEs |
-| `GET /tariffs` | `checkTariffsGate` | Public tariff feed |
-| `POST /sync-operator` | `verifyPartnerApiKey` | Bulk operator+location+EVSE+connector upsert from partner payload. Regular keys: confined to their own company. Master keys (`ApiKey.isMaster`): resolve/auto-create any operator by `operator_reference_id`/name |
-| `POST /ingest` | `verifyPartnerApiKey` | Bulk location/EVSE upsert by numeric ID |
-| `PATCH /external/locations/:id` | `verifyPartnerApiKey` | Partial location update |
-| `PATCH /external/locations/:locationId/evses/:evseId` | `verifyPartnerApiKey` | Partial EVSE update |
-| `PATCH /external/evses/:evseId/connectors/:connectorId` | `verifyPartnerApiKey` | Partial connector update |
-| `PATCH /location/:id/metadata` | `protect` | Internal metadata edit, correctly tenant-checked |
-| `GET /admin/traffic-metrics`, `GET /admin/rate-limit-telemetry` | `protect` | Traffic/telemetry dashboards |
-| `GET /preview/feed`, `GET /preview/tariffs` | `protect` | Tenant-scoped preview of the public feed for the operator's own portal |
-| `GET /keys`, `POST /keys`, `PATCH /keys/:id`, `DELETE /keys/:id` | `protect` | Partner API key management (list/generate/grant-or-revoke master flag/revoke) |
+| `/health` | none | Liveness probe |
+| `/auth` | none | Register (company + admin), login, email verification |
+| `/companies` | `protect` (+ `restrictTo`) | Company CRUD, self-service profile update |
+| `/locations` | `protect` | Location CRUD, image upload (`POST /:id/media`), image delete |
+| `/charge-points` | `protect` | EVSE CRUD, with eMI3 `evse_id` validation on write |
+| `/connectors` | `protect` | Connector CRUD, with cross-tenant tariff-link checks |
+| `/tariffs` | `protect` + `restrictTo` | Tariff CRUD |
+| `/analytics` | `protect` | Tenant-scoped network overview (`GET /overview`) |
+| `/sessions` | `protect` | Live charging sessions & transaction history |
+| `/users` | `protect` | Self-service profile/password |
+| `/audit` | `protect` | Paginated audit log |
+| `/dashboard` | `protect` | Aggregated dashboard metrics + 7-day chart |
+| `/open-data` | mixed (see below) | Public feeds, partner ingestion, key management, previews, compliance |
+| `/admin/moderation` | `protect` + `SUPER_ADMIN` | Approval queue, maintenance toggles |
+| `/admin` | `protect` + `SUPER_ADMIN` | Platform-wide user/company status, rate-limit config |
 
-## 5. Rate Limiting Layers
+### `/open-data` detail
 
-Two independent, differently-scoped limiters exist — see `CLAUDE.md` §3 for the do/don't summary:
+| Method & path | Middleware | Controller | Notes |
+|---|---|---|---|
+| `GET /public/location/:operatorReferenceId` | `feedRateLimiter` → `logApiRequest` → `checkLocationsGate` | `feedController` | Public OCPI 2.2.1 Location feed. Requires an **ACTIVE** company; returns only `isApproved && publish` sites |
+| `GET /public/tariff/:operatorReferenceId` | `feedRateLimiter` → `logApiRequest` → `checkTariffsGate` | `feedController` | Public OCPI 2.2.1 Tariff feed; ids line up with `connector.tariff_ids` |
+| `GET /vocabularies` | none | `feedController` | The controlled vocabularies, cacheable. The portal's pickers are built from this, so the UI cannot offer a value the feed would reject |
+| `POST /sync-operator`, `/sync-tariffs`, `/sync-operator-login` | `verifyPartnerApiKey` | `operatorSyncController` | Bulk partner sync. Regular keys stay in their own company; master keys may target any operator |
+| `POST /ingest` | `verifyPartnerApiKey` | `partnerIngestController` | Bulk location/EVSE upsert, normalised on the way in |
+| `PATCH /external/locations/:id` | `verifyPartnerApiKey` | `partnerIngestController` | Partial location update |
+| `PATCH /external/locations/:locationId/evses/:evseId` | `verifyPartnerApiKey` | `partnerIngestController` | Partial EVSE + connector update |
+| `PATCH /external/evses/:evseId/connectors/:connectorId` | `verifyPartnerApiKey` | `partnerIngestController` | Partial connector update |
+| `PATCH /location/:id/metadata` | `protect` | `locationMetadataController` | The portal's "edit this site" save |
+| `GET /location/:id/editor` | `protect` | `feedController` | Everything the site editor needs in one call: stored values, the operator's tariffs, and the compliance report |
+| `GET /compliance`, `GET /compliance/:id` | `protect` | `feedController` | Data-quality audit, ranked by how many sites share each problem |
+| `GET /preview/feed`, `GET /preview/tariffs` | `protect` | `feedController` | The operator's own records through the same serializer, annotated with `_portal` |
+| `GET /admin/traffic-metrics`, `GET /admin/rate-limit-telemetry` | `protect` | `telemetryController` | Traffic and limiter telemetry |
+| `GET/POST/PATCH/DELETE /keys[/:id]` | `protect` | `apiKeyController` | Partner API key management |
 
-1. **`globalRateLimiter`** (`server.js`) — static, in-memory, 300 req/15 min per IP across all `/api/`.
-2. **`feedRateLimiter`** (`backend/src/middlewares/requestTracker.js`) — dynamic, DB-backed configuration (`SystemConfig.feedRateLimitMax` / `feedRateLimitWindow` / `rateLimitingEnabled`), cached in-process and refreshed on boot or via `PUT /admin/config/rate-limit`. Applied only to the public `GET /open-data/feed`. On trip, writes a `RequestLog(statusCode: 429)` row synchronously inside its `handler`.
-3. **`publicFeedLimiter`** (`backend/src/middlewares/rateLimiter.js`) — a third, stricter (1 req/30s) limiter is defined but **not currently imported/mounted anywhere**; likely an earlier iteration of `feedRateLimiter` left in place.
+## 7. Response Envelopes
 
-All rate limiting is **in-memory per Node process** — correctness assumes a single backend instance. See `docs/GAP_ANALYSIS.md` / `docs/ROADMAP.md` for the Redis-backed follow-up.
+Two shapes, deliberately different — do not mix them.
 
-## 6. Auth & Identity
+**Internal admin API** (`src/core/respond.js`):
+```json
+{ "success": true, "data": {}, "message": "optional" }
+```
 
-- **Registration** (`POST /auth/register`): creates a `Company` (`status: 'PENDING'`) and its first `User` (`role: COMPANY_ADMIN`, `isActivated: false`) in one transaction, emails an activation link (`activationToken`, nodemailer), writes an `AuditLog` entry.
-- **Email verification** (`GET /auth/verify-email`): flips `isActivated: true`, archives the token in place (`ARCHIVED_<id>_<random>`) rather than nulling it (keeps the unique constraint intact while marking it spent).
-- **Login** (`POST /auth/login`): `bcrypt.compare`, issues `jwt.sign({ id, role, companyId }, JWT_SECRET, { expiresIn: '1d' })`. Rejects unauthenticated/inactive accounts; does **not** check the parent company's status at login time (only `protect` does, on the next request).
-- **Session state**: stateless JWT, no refresh tokens, no forgot-password flow exists anywhere in the backend or frontend.
-- **Company admin approval flow**: `SUPER_ADMIN` flips `Company.status` between `ACTIVE`/`SUSPENDED` via `PUT /admin/companies/:id/status`, which cascades activation/suspension to that company's users.
-- **Partner API keys**: `ApiKey` stores the key two ways (`backend/src/utils/apiKeyHash.js`) — `key` is a one-way HMAC-SHA256 hash used only for the auth lookup in `verifyPartnerApiKey`, and `encryptedKey` is a reversible AES-256-GCM encryption of the same value. `GET /open-data/keys` decrypts and returns the real value every time (not just once at creation) so a Super Admin or the owning company can copy it anytime — a deliberate recoverability-over-strict-secrecy tradeoff (see `docs/GAP_ANALYSIS.md`); keys created before `encryptedKey` existed return `key: null` (permanently non-recoverable). `verifyPartnerApiKey` hashes the incoming `x-api-key` header before the DB lookup, and attaches both `req.partnerCompanyId` and `req.isMasterKey` (from `ApiKey.isMaster`). `DELETE /open-data/keys/:id` soft-revokes a key (`isActive: false`); `PATCH /open-data/keys/:id` (`SUPER_ADMIN`-only) grants/revokes the `isMaster` flag, which controls `syncOperatorData`'s cross-operator sync privilege.
+**Public OCPI feeds** (`src/ocpi/envelope.js`):
+```json
+{ "data": [], "status_code": 1000, "status_message": "Success", "timestamp": "2027-01-01T09:30:00Z" }
+```
 
-## 7. Data Model (Prisma / MySQL, `relationMode: "prisma"`)
+Pagination for the OCPI feeds travels in headers (`X-Total-Count`, `X-Limit`, `Link; rel="next"`) as the spec requires. A non-standard `meta` block is attached alongside as a documented extension, because the portal's preview screens read it; OCPI clients ignore unknown keys.
+
+## 8. Rate Limiting Layers
+
+Two independent limiters:
+
+1. **`globalRateLimiter`** (`src/app.js`) — static, in-memory, 300 req / 15 min per IP across `/api/`.
+2. **`feedRateLimiter`** (`src/middlewares/requestTracker.js`) — DB-configured from `SystemConfig`, applied to the public feeds. Because `express-rate-limit` fixes `windowMs` at construction, the limiter instance is **rebuilt** whenever the configured window changes; previously a window change was stored and reported but never actually enforced.
+
+429s are written to `RequestLog` inside the limiter's own handler; `logApiRequest` explicitly skips them, so a throttle is counted once.
+
+All rate limiting is **in-memory per Node process**, so the limit is per instance rather than global under horizontal scaling. See `docs/ROADMAP.md`.
+
+## 9. Auth & Identity
+
+- **Registration** (`POST /auth/register`): creates a `Company` (`status: 'PENDING'`) and its first `User` (`COMPANY_ADMIN`, `isActivated: false`), emails an activation link, writes an `AuditLog` entry.
+- **Email verification** (`GET /auth/verify-email`): flips `isActivated: true` and archives the token in place rather than nulling it.
+- **Login** (`POST /auth/login`): `bcrypt.compare`, issues a 1-day JWT. Does not check the parent company's status at login time — `protect` does, on the next request.
+- **Session state**: stateless JWT. No refresh tokens, and **no forgot-password flow exists** in the backend or frontend; the login screen says so rather than linking to a page that doesn't exist.
+- **Partner API keys**: stored twice (`src/utils/apiKeyHash.js`) — a one-way HMAC for the auth lookup, and a reversible AES-256-GCM copy so an authorised viewer can recover the value at any time. Keys predating the `encryptedKey` column return `key: null`.
+
+## 10. Data Model (Prisma, `relationMode: "prisma"`)
 
 ```
 Company 1──* User
@@ -143,23 +224,27 @@ RequestLog                 (append-only traffic/telemetry log)
 ```
 
 Key notes:
-- `relationMode = "prisma"` means **no real foreign-key constraints in MySQL** — referential integrity and cascading deletes are entirely application-enforced via manual `$transaction` chains. Any new relation added to the schema needs its own hand-written cascade logic.
-- Many OCPI-shaped attributes are stored as JSON-encoded `String @db.Text` columns rather than native JSON (MySQL JSON columns exist but weren't used) — see `CLAUDE.md` §2 for the full list and the `safeJsonParse` convention used to read them back.
-- `SystemConfig` is a singleton table (one row) holding both maintenance-gate flags (`locationsBlocked`, `tariffsBlocked`, `portalBlocked`, `keysBlocked`, `globalAlert`/`alertMessage`) and the dynamic feed rate-limit configuration. It must always be looked up with `findFirst()`, never a hardcoded ID (see `docs/GAP_ANALYSIS.md` for the one place that violates this).
-- `RequestLog` is the backing table for both the 429-throttle telemetry and general traffic analytics (`GET /open-data/admin/traffic-metrics`, `GET /open-data/admin/rate-limit-telemetry`, and the Super Admin "Traffic Analytics" frontend page).
+- `relationMode = "prisma"` means **no real foreign-key constraints** — referential integrity and cascading deletes are entirely application-enforced via manual `$transaction` chains. Any new relation needs its own hand-written cascade.
+- Many OCPI-shaped attributes are stored as JSON-encoded `String @db.Text` columns. Read them with `normalize.parseJsonColumn` (or `core/http.safeJsonParse`), never a bare `JSON.parse`.
+- `Connector` has **no timestamp columns**, so a connector's `last_updated` is inherited from its parent EVSE. Adding `createdAt`/`updatedAt` to `Connector` is a tracked improvement (`docs/ROADMAP.md`).
+- **The datasource provider is `sqlserver`, but `prisma/migrations/migration_lock.toml` still says `mysql`** and the existing migration SQL is MySQL DDL. Migrations therefore cannot be replayed against SQL Server as they stand — see `docs/GAP_ANALYSIS.md`.
 
-## 8. Frontend Architecture
+## 11. Frontend Architecture
 
-- **Next.js App Router, static export** (`next.config.mjs`: `output: 'export'`, `images.unoptimized: true`, `trailingSlash: true`). No server-side rendering or Edge Middleware runs in production — the deployed artifact is a plain static bundle (`frontend/out`).
-- **Route groups**:
-  - `src/app/(public)/` — `login`, `register`, `verify-email`, plus a public marketing `open-data` landing page.
-  - `src/app/(dashboard)/` — everything behind auth: `analytics`, `audit`, `charge-points`, `connectors`, `locations` (+ `locations/enrich`), `tariffs`, `sessions/live`, `transactions`, `developer-keys`, `open-data/keys`, `open-data/preview`, `settings`, `company/dashboard`, `company/settings`, `maintenance`, and the `super-admin/*` subtree (`dashboard`, `approvals`, `companies`, `users`, `request-logs`, `traffic-analytics`).
-- **State**: a single Zustand store (`src/store/authStore.js`, with `persist` middleware → `localStorage['ev-auth-storage']`) holding `{ user, token }`. Login also mirrors `token`/`userRole` into cookies (intended for middleware-based routing, see below).
-- **API layer**: `src/lib/axios.js` exports a configured Axios instance — attaches `Authorization: Bearer <token>` from the `token` cookie on every request, and on a `401` response clears auth state (store + cookies) and hard-redirects to `/login?expired=true`. New API calls should always go through this instance.
-- **Auth gating**: `src/proxy.js` is correctly written per Next.js 16's `proxy.js` convention (the renamed successor to `middleware.js` — right path, right `export function proxy`, right `config.matcher`) and would redirect by role/token at the network boundary. It's inert in this deployment purely because `output: 'export'` disables Proxy/Middleware in static export mode — confirmed by an actual `next build`, which prints a warning to that effect. The actual, functioning gate is client-side in `src/app/(dashboard)/layout.jsx`: redirects to `/login` if no token, and filters the sidebar's `MENU_ITEMS` by `user.role`. This only hides navigation, not direct URL access — page-level protection relies on the backend API rejecting unauthorized requests. If the deployment ever moves off static export, `src/proxy.js` starts working with no code changes.
-- **Maps**: Leaflet + react-leaflet (`src/components/maps/LiveLeafletMapInstance.jsx`), tiles from the public OpenStreetMap tile server, marker icons loaded at runtime from `unpkg.com`/`raw.githubusercontent.com` CDNs rather than bundled.
+- **Next.js App Router, static export** (`output: 'export'`, `images.unoptimized: true`, `trailingSlash: true`). No SSR or Edge Middleware in production.
+- **Design system** — `src/app/globals.css` defines the tokens (brand amber, volt green, ink neutrals, surfaces, shadows) and the component classes (`.card`, `.btn`, `.input`, `.badge`, `.table`, …). `src/components/ui/` wraps those as React primitives and is the only thing pages should import from:
+  - `primitives.jsx` — Button, Badge, StatusBadge, Card, Panel, EmptyState, Callout, loading states
+  - `forms.jsx` — Field, TextField, SelectField, TextareaField, ToggleField, **ChipPicker**, SearchInput, Segmented
+  - `layout.jsx` — PageHeader, StatTile/StatGrid, Toolbar, Tabs, SplitLayout
+  - `DataTable.jsx`, `Modal.jsx`, `Toast.jsx`, `Compliance.jsx`, `OpeningHours.jsx`, `ImageManager.jsx`
+- **Charts** — `src/lib/chartPalette.js` holds a palette validated for colour-vision deficiency and contrast against the chart surface; `src/components/charts/BarChart.jsx` renders single-series columns with a hover layer and a table fallback. One axis, never two.
+- **OCPI in the UI** — `src/lib/ocpi.js` fetches the vocabularies from the backend and maps each constant to a plain-English label (`IEC_62196_T2` → "Type 2 (Mennekes)"). Pickers are built from the fetched list, so an invalid value cannot be entered.
+- **State**: a single Zustand store (`src/store/authStore.js`, persisted to `localStorage`) holding `{ user, token }`; `token`/`userRole` are mirrored into cookies.
+- **API layer**: `src/lib/axios.js` — attaches the bearer token, and on `401` clears auth state and redirects to `/login?expired=true`. All API calls go through this instance.
+- **Auth gating**: `src/proxy.js` is correct per Next.js 16's convention but inert under static export. The functioning gate is client-side in `src/app/(dashboard)/layout.jsx`, which hides navigation by role; it is **not** a security boundary — page-level protection relies on the backend rejecting unauthorised requests.
 
-## 9. Documentation Cross-References
-- Known bugs, security gaps, dead code, response-shape inconsistencies: `docs/GAP_ANALYSIS.md`
-- Prioritized remediation and feature roadmap: `docs/ROADMAP.md`
+## 12. Documentation Cross-References
+- Known bugs, security gaps, dead code: `docs/GAP_ANALYSIS.md`
+- Prioritised remediation and feature roadmap: `docs/ROADMAP.md`
 - Day-to-day conventions and commands: `../CLAUDE.md`
+- Deployment runbooks: `docs/DEPLOYMENT.md`, `docs/DEPLOYMENT_IIS.md`, `docs/DEPLOYMENT_DOCKER.md`

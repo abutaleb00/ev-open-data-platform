@@ -4,3 +4,10 @@ CLAUDE.md
 
 # Docker Compose env file (real secrets) - see .env.docker.example for the template
 .env
+
+# Local artefacts from the SQL Server migration and dev runs - never commit.
+# The .env backup carries real credentials; the .bak is a database dump.
+backend/.env.backup-before-mssql
+backend/*.bak
+backend/*.err
+backend/*.log

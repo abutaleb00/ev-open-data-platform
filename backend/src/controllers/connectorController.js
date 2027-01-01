@@ -1,21 +1,34 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const { touchCompany } = require('../utils/touchCompany');
+const { getClientIp, safeJsonParse } = require('../core/http');
+const { normalize: N } = require('../ocpi');
 
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
+/**
+ * Tariffs are per-company. Attaching one from another operator would publish a
+ * price that isn't theirs and leak the tariff's existence across the tenant
+ * boundary, so the link is checked against the connector's owning company
+ * rather than trusted from the request body.
+ *
+ * @returns {null | string} an error message, or null when the link is allowed.
+ */
+const checkTariffOwnership = async (tariffId, companyId) => {
+    if (tariffId === null || tariffId === undefined || tariffId === '') return null;
+
+    const parsed = parseInt(tariffId, 10);
+    if (Number.isNaN(parsed)) return 'Invalid tariff ID.';
+
+    const tariff = await prisma.tariff.findUnique({
+        where: { id: parsed },
+        select: { companyId: true }
+    });
+
+    if (!tariff) return 'That tariff does not exist.';
+    if (tariff.companyId !== companyId) return 'That tariff belongs to a different operator.';
+    return null;
 };
 
-// Safe JSON parser helper
-const safeJsonParse = (str) => {
-    if (!str) return null;
-    try {
-        return JSON.parse(str);
-    } catch (_) {
-        return str;
-    }
-};
+/** Derives the coarse AC/DC column from the OCPI power type. */
+const acOrDc = (powerType) => (powerType === 'DC' ? 'DC' : 'AC');
 
 // 1. GET ALL CONNECTORS (Supports Role Boundaries, OCPI 1:1 Pass-Through Mapping, & Tariff Metadata)
 exports.getAllConnectors = async (req, res) => {
@@ -94,6 +107,121 @@ exports.getAllConnectors = async (req, res) => {
     }
 };
 
+// 1b. GET ONE CONNECTOR
+// Backs the dedicated view/edit screens. Includes the charging history summary,
+// because that is what decides whether the connector can be deleted at all.
+exports.getConnectorById = async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10);
+        if (Number.isNaN(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid connector ID.' });
+        }
+
+        const { role, companyId } = req.user;
+
+        const conn = await prisma.connector.findUnique({
+            where: { id },
+            include: {
+                tariff: { select: { id: true, name: true, pricePerKwh: true, currency: true, tariffUid: true } },
+                chargePoint: {
+                    select: {
+                        id: true, hardwareId: true, evseUid: true, status: true, isApproved: true,
+                        location: {
+                            select: {
+                                id: true, name: true, address: true, city: true, postcode: true,
+                                companyId: true, isApproved: true, publish: true,
+                                company: { select: { id: true, name: true } }
+                            }
+                        }
+                    }
+                },
+                sessions: {
+                    select: { id: true, startTime: true, endTime: true, kwhConsumed: true, totalCost: true, status: true },
+                    orderBy: { startTime: 'desc' },
+                    take: 5
+                }
+            }
+        });
+
+        if (!conn) {
+            return res.status(404).json({ success: false, message: 'Connector not found.' });
+        }
+
+        if (role !== 'SUPER_ADMIN' && conn.chargePoint.location.companyId !== parseInt(companyId, 10)) {
+            return res.status(403).json({ success: false, message: 'Forbidden: access denied.' });
+        }
+
+        const sessionCount = await prisma.session.count({ where: { connectorId: id } });
+        const powerType = conn.powerType;
+
+        // A partner sync supplies tariff_ids as opaque UIDs. Resolve them to the
+        // operator's real tariffs so the portal can show a name and a price
+        // instead of a row of UUIDs the reader can do nothing with. Scoped to
+        // the owning company - a UID must never resolve across tenants.
+        const rawTariffIds = safeJsonParse(conn.tariffIdsJson) || [];
+        const wantedUids = rawTariffIds.map((t) => String(t).trim()).filter(Boolean);
+        const referencedTariffs = wantedUids.length
+            ? await prisma.tariff.findMany({
+                where: {
+                    companyId: conn.chargePoint?.location?.companyId,
+                    tariffUid: { in: wantedUids }
+                },
+                select: { id: true, tariffUid: true, name: true, pricePerKwh: true, currency: true }
+            })
+            : [];
+
+        // Report them in the payload's own order, and say which didn't resolve.
+        const tariffByUid = new Map(referencedTariffs.map((t) => [t.tariffUid, t]));
+        const resolvedTariffs = wantedUids.map((uid) => tariffByUid.get(uid)).filter(Boolean);
+        const unresolvedTariffIds = wantedUids.filter((uid) => !tariffByUid.has(uid));
+
+        return res.json({
+            success: true,
+            data: {
+                id: conn.id,
+                connectorUid: conn.connectorUid,
+                type: conn.type,
+                standard: conn.standard,
+                format: conn.format,
+                powerType,
+                status: conn.status,
+                maxVoltage: conn.voltage,
+                maxAmperage: conn.amperage,
+                storedMaxPowerKw: conn.maxPowerKw,
+                maxElectricPower: N.maxElectricPower(conn.maxPowerKw, {
+                    voltage: N.maxVoltage(conn.voltage, powerType),
+                    amperage: conn.amperage,
+                    powerType
+                }),
+                termsAndConditions: conn.termsAndConditions,
+                tariffId: conn.tariffId,
+                // Prefer the relational link; fall back to the first tariff the
+                // synced ids resolved to, so a partner-synced connector still
+                // reports a price rather than looking unpriced.
+                tariff: conn.tariff || resolvedTariffs[0] || null,
+                tariffIds: rawTariffIds,
+                referencedTariffs: resolvedTariffs,
+                unresolvedTariffIds,
+
+                chargePointId: conn.chargePointId,
+                chargePoint: conn.chargePoint,
+                locationId: conn.chargePoint?.location?.id || null,
+                locationName: conn.chargePoint?.location?.name || null,
+                companyName: conn.chargePoint?.location?.company?.name || null,
+
+                // A connector with real sessions must never be deleted - the
+                // cascade refuses it, so the UI needs to know up front.
+                sessionCount,
+                canDelete: sessionCount === 0,
+                recentSessions: conn.sessions || []
+            }
+        });
+    } catch (error) {
+        console.error('Get connector error:', error);
+        return res.status(500).json({ success: false, message: 'Failed to fetch that connector.' });
+    }
+};
+
 // 2. CREATE A NEW CONNECTOR
 exports.createConnector = async (req, res) => {
     try {
@@ -124,21 +252,40 @@ exports.createConnector = async (req, res) => {
             return res.status(403).json({ success: false, message: "Unauthorized: Targeted charge point hardware node belongs to a different network tenancy." });
         }
 
+        const tariffError = await checkTariffOwnership(tariffId, targetCP.location.companyId);
+        if (tariffError) {
+            return res.status(403).json({ success: false, message: tariffError });
+        }
+
+        // Coerced onto the OCPI vocabulary on the way in. max_voltage is stored
+        // line-to-neutral (a 400 V three-phase supply becomes 230 V), and the kW
+        // figure is reconciled against V x A x phases so a unit mix-up can't
+        // publish a 5 MW lamp post - see src/ocpi/normalize.js.
+        const resolvedPowerType = N.enumValue(powerType, 'POWER_TYPES', 'AC_3_PHASE');
+        const resolvedVoltage = N.maxVoltage(voltage, resolvedPowerType);
+        const resolvedAmperage = N.maxAmperage(amperage);
+        const watts = N.maxElectricPower(maxPowerKw, {
+            voltage: resolvedVoltage,
+            amperage: resolvedAmperage,
+            powerType: resolvedPowerType
+        });
+
         const connector = await prisma.connector.create({
             data: {
-                type: type || (powerType && powerType.includes("AC") ? "AC" : "DC"),
-                maxPowerKw: parseFloat(maxPowerKw) || 22.0,
-                status: status || 'AVAILABLE',
+                type: type || acOrDc(resolvedPowerType),
+                maxPowerKw: watts !== null ? watts / 1000 : 22.0,
+                status: N.enumValue(status, 'EVSE_STATUS', 'AVAILABLE'),
                 chargePointId: targetCpId,
-                connectorUid: connectorUid || null,
+                connectorUid: N.idStr(connectorUid, 36),
                 ...(tariffId && { tariffId: parseInt(tariffId, 10) }),
 
-                standard: standard || "IEC_62196_T2",
-                format: format || "SOCKET",
-                powerType: powerType || "AC_3_PHASE",
-                voltage: voltage ? parseInt(voltage, 10) : 230,
-                amperage: amperage ? parseInt(amperage, 10) : 32,
-                termsAndConditions: termsAndConditions || null,
+                standard: N.enumValue(standard, 'CONNECTOR_STANDARDS', 'IEC_62196_T2'),
+                format: N.enumValue(format, 'CONNECTOR_FORMATS', 'SOCKET'),
+                powerType: resolvedPowerType,
+                voltage: resolvedVoltage,
+                amperage: resolvedAmperage,
+                // Must be a URL or nothing - free text here is a schema violation.
+                termsAndConditions: N.url(termsAndConditions),
                 tariffIdsJson: Array.isArray(tariffIds) ? JSON.stringify(tariffIds) : (tariffIds ? JSON.stringify([tariffIds]) : null)
             }
         });
@@ -189,18 +336,50 @@ exports.updateConnector = async (req, res) => {
             return res.status(403).json({ success: false, message: "Unauthorized access or modification sequence violation to this asset tracker." });
         }
 
+        const tariffError = await checkTariffOwnership(tariffId, existingConnector.chargePoint.location.companyId);
+        if (tariffError) {
+            return res.status(403).json({ success: false, message: tariffError });
+        }
+
+        // Electrical values are interdependent, so they are resolved together
+        // against the record's current state rather than field by field - a
+        // payload that changes only the power type still has to re-derive the
+        // line-to-neutral voltage and the watt figure from it.
+        const resolvedPowerType = powerType
+            ? N.enumValue(powerType, 'POWER_TYPES', existingConnector.powerType)
+            : existingConnector.powerType;
+        const resolvedVoltage = voltage !== undefined
+            ? N.maxVoltage(voltage, resolvedPowerType)
+            : N.maxVoltage(existingConnector.voltage, resolvedPowerType);
+        const resolvedAmperage = amperage !== undefined
+            ? N.maxAmperage(amperage)
+            : existingConnector.amperage;
+
+        const touchesElectrical =
+            maxPowerKw !== undefined || voltage !== undefined || amperage !== undefined || powerType !== undefined;
+
+        const watts = touchesElectrical
+            ? N.maxElectricPower(maxPowerKw !== undefined ? maxPowerKw : existingConnector.maxPowerKw, {
+                voltage: resolvedVoltage,
+                amperage: resolvedAmperage,
+                powerType: resolvedPowerType
+            })
+            : null;
+
         const updateData = {
             ...(type && { type }),
-            ...(maxPowerKw !== undefined && { maxPowerKw: parseFloat(maxPowerKw) }),
-            ...(status && { status }),
+            ...(touchesElectrical && {
+                powerType: resolvedPowerType,
+                voltage: resolvedVoltage,
+                amperage: resolvedAmperage,
+                ...(watts !== null && { maxPowerKw: watts / 1000 })
+            }),
+            ...(status && { status: N.enumValue(status, 'EVSE_STATUS', 'UNKNOWN') }),
             ...(tariffId !== undefined && { tariffId: tariffId ? parseInt(tariffId, 10) : null }),
-            ...(connectorUid !== undefined && { connectorUid }),
-            ...(standard && { standard }),
-            ...(format && { format }),
-            ...(powerType && { powerType }),
-            ...(voltage !== undefined && { voltage: parseInt(voltage, 10) }),
-            ...(amperage !== undefined && { amperage: parseInt(amperage, 10) }),
-            ...(termsAndConditions !== undefined && { termsAndConditions }),
+            ...(connectorUid !== undefined && { connectorUid: N.idStr(connectorUid, 36) }),
+            ...(standard && { standard: N.enumValue(standard, 'CONNECTOR_STANDARDS', 'IEC_62196_T2') }),
+            ...(format && { format: N.enumValue(format, 'CONNECTOR_FORMATS', 'SOCKET') }),
+            ...(termsAndConditions !== undefined && { termsAndConditions: N.url(termsAndConditions) }),
             ...(tariffIds !== undefined && { tariffIdsJson: Array.isArray(tariffIds) ? JSON.stringify(tariffIds) : JSON.stringify([tariffIds]) })
         };
 

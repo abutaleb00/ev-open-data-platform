@@ -1,112 +1,107 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
+const asyncHandler = require('../core/asyncHandler');
+const { ok } = require('../core/respond');
+const { enums } = require('../ocpi');
 
-exports.getOverviewStats = async (req, res) => {
-    try {
-        if (!req.user) {
-            return res.status(401).json({ success: false, message: 'Authentication context missing.' });
+/**
+ * Network overview: how much infrastructure exists, what state it is in, and
+ * how much of it has cleared moderation.
+ *
+ * The status breakdown is keyed on the OCPI 2.2.1 vocabulary rather than the
+ * ad-hoc set this used to use (OCCUPIED / FAULTED / OUT_OF_SERVICE /
+ * OPERATIONAL). That mattered: the old version's fallback branch counted any
+ * unrecognised status as AVAILABLE, so an out-of-order unit was reported as
+ * ready to use. Anything unrecognised now lands in UNKNOWN, which is both a
+ * real OCPI value and an honest answer.
+ */
+exports.getOverviewStats = asyncHandler(async (req, res) => {
+    const { role, companyId } = req.user;
+    const isSuperAdmin = role === 'SUPER_ADMIN';
+
+    const requestedCompanyId = req.query.filterCompanyId ? parseInt(req.query.filterCompanyId, 10) : null;
+    const scopeCompanyId = isSuperAdmin ? requestedCompanyId : parseInt(companyId, 10);
+
+    const locationWhere = scopeCompanyId ? { companyId: scopeCompanyId } : {};
+    const chargePointWhere = scopeCompanyId ? { location: { companyId: scopeCompanyId } } : {};
+
+    const [
+        totalCompanies,
+        totalLocations,
+        approvedLocations,
+        publishedLocations,
+        totalChargePoints,
+        approvedChargePoints,
+        totalConnectors,
+        pricedConnectors,
+        chargePoints
+    ] = await prisma.$transaction([
+        isSuperAdmin ? prisma.company.count() : prisma.company.count({ where: { id: scopeCompanyId } }),
+        prisma.location.count({ where: locationWhere }),
+        prisma.location.count({ where: { ...locationWhere, isApproved: true } }),
+        prisma.location.count({ where: { ...locationWhere, isApproved: true, publish: true } }),
+        prisma.chargePoint.count({ where: chargePointWhere }),
+        prisma.chargePoint.count({ where: { ...chargePointWhere, isApproved: true } }),
+        prisma.connector.count({ where: scopeCompanyId ? { chargePoint: chargePointWhere } : {} }),
+        prisma.connector.count({
+            where: {
+                ...(scopeCompanyId ? { chargePoint: chargePointWhere } : {}),
+                tariffId: { not: null }
+            }
+        }),
+        prisma.chargePoint.findMany({
+            where: chargePointWhere,
+            select: { status: true, isApproved: true, location: { select: { isApproved: true, publish: true } } }
+        })
+    ]);
+
+    // Seed every OCPI status so the frontend gets a stable shape rather than
+    // only the statuses that happen to be present.
+    const byStatus = Object.fromEntries(enums.EVSE_STATUS.map((status) => [status, 0]));
+    let notPublished = 0;
+
+    for (const cp of chargePoints) {
+        const reachesTheFeed = cp.isApproved && cp.location?.isApproved && cp.location?.publish;
+
+        // A unit behind the moderation queue has no public state at all, so it
+        // is counted separately rather than folded into one of the live ones.
+        if (!reachesTheFeed) {
+            notPublished += 1;
+            continue;
         }
 
-        const { role, companyId } = req.user;
-        const isSuperAdmin = role === 'SUPER_ADMIN';
-
-        // Parse the optional dropdown company filter sent by the frontend UI
-        const targetCompanyId = req.query.filterCompanyId ? parseInt(req.query.filterCompanyId) : null;
-        const activeCompanyId = isSuperAdmin ? targetCompanyId : parseInt(companyId);
-
-        // --- 1. SET UP RELATION-SAFE WHERE CLAUSES ---
-        let locationWhere = {};
-        let cpWhereClause = {};
-
-        if (activeCompanyId) {
-            locationWhere = { companyId: activeCompanyId };
-            cpWhereClause = { location: { companyId: activeCompanyId } };
-        }
-
-        // --- 2. INFRASTRUCTURE METRICS ---
-        const totalCompanies = isSuperAdmin ? await prisma.company.count() : 1;
-        const totalLocations = await prisma.location.count({ where: locationWhere });
-        const totalChargePoints = await prisma.chargePoint.count({ where: cpWhereClause });
-
-        // --- 3. HARDWARE HEALTH STATUS BREAKDOWN (WITH APPROVAL CHECK) ---
-        // Fetch all charge points matching the multi-tenant context to calculate realistic states
-        const allChargePoints = await prisma.chargePoint.findMany({
-            where: cpWhereClause,
-            select: {
-                status: true,
-                isApproved: true,
-                location: {
-                    select: { isApproved: true }
-                }
-            }
-        });
-
-        // Initialize status tracker object with explicit defaults
-        const formattedStatuses = {
-            AVAILABLE: 0,
-            OCCUPIED: 0,
-            CHARGING: 0,
-            RESERVED: 0,
-            FAULTED: 0,
-            OUT_OF_SERVICE: 0,
-            PLANNED: 0,
-            OPERATIONAL: 0
-        };
-
-        // Process every node realistically
-        allChargePoints.forEach(cp => {
-            const isPlatformApproved = cp.isApproved && cp.location?.isApproved;
-
-            if (!isPlatformApproved) {
-                // 🔥 REALISTIC FIX: If the hardware or site isn't approved, it cannot be live!
-                // Force it to register under PLANNED (or staging status) instead of AVAILABLE.
-                formattedStatuses.PLANNED += 1;
-            } else {
-                // If fully verified, parse the active network state reported by the station hardware
-                const statusKey = cp.status || 'AVAILABLE';
-                if (formattedStatuses[statusKey] !== undefined) {
-                    formattedStatuses[statusKey] += 1;
-                } else {
-                    formattedStatuses.AVAILABLE += 1; // Fallback container safe check
-                }
-            }
-        });
-
-        // --- 4. DATA MODERATION PIPELINE METRICS ---
-        const approvedLocations = await prisma.location.count({
-            where: { ...locationWhere, isApproved: true }
-        });
-        const approvedChargePoints = await prisma.chargePoint.count({
-            where: { ...cpWhereClause, isApproved: true }
-        });
-
-        // --- 5. COMPACT CLEANED PAYLOAD OUTPUT ---
-        res.json({
-            success: true,
-            data: {
-                metrics: {
-                    companies: totalCompanies,
-                    locations: totalLocations,
-                    chargePoints: totalChargePoints
-                },
-                health: formattedStatuses,
-                approvals: {
-                    locations: {
-                        total: totalLocations,
-                        approved: approvedLocations,
-                        pending: totalLocations - approvedLocations
-                    },
-                    chargePoints: {
-                        total: totalChargePoints,
-                        approved: approvedChargePoints,
-                        pending: totalChargePoints - approvedChargePoints
-                    }
-                }
-            }
-        });
-
-    } catch (error) {
-        console.error("Analytics extraction engine breakdown error:", error);
-        res.status(500).json({ success: false, message: "Analytics computation pipeline failure." });
+        const status = enums.SETS.EVSE_STATUS.has(cp.status) ? cp.status : 'UNKNOWN';
+        byStatus[status] += 1;
     }
-};
+
+    return ok(res, {
+        metrics: {
+            companies: totalCompanies,
+            locations: totalLocations,
+            chargePoints: totalChargePoints,
+            connectors: totalConnectors
+        },
+        health: {
+            byStatus,
+            notPublished,
+            liveTotal: totalChargePoints - notPublished
+        },
+        approvals: {
+            locations: {
+                total: totalLocations,
+                approved: approvedLocations,
+                published: publishedLocations,
+                pending: totalLocations - approvedLocations
+            },
+            chargePoints: {
+                total: totalChargePoints,
+                approved: approvedChargePoints,
+                pending: totalChargePoints - approvedChargePoints
+            }
+        },
+        pricing: {
+            connectors: totalConnectors,
+            priced: pricedConnectors,
+            unpriced: totalConnectors - pricedConnectors
+        }
+    });
+});

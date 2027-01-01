@@ -14,8 +14,10 @@ router.use((req, res, next) => {
 
 // Platform Users & Company Moderation
 router.get('/users', adminController.getAllUsers);
+router.get('/users/:id', adminController.getUserById);
 router.put('/companies/:id/status', adminController.updateCompanyStatus);
 router.put('/users/:id/status', adminController.updateUserStatus);
+router.put('/users/:id/password', adminController.resetUserPassword);
 
 // System Rate Limit Controls
 router.get('/config/rate-limit', adminController.getRateLimitConfig);

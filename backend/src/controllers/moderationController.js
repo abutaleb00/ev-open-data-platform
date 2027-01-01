@@ -1,11 +1,6 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/prisma');
 const { touchCompany } = require('../utils/touchCompany');
-
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+const { getClientIp } = require('../core/http');
 
 // Get all submissions requiring review (both locations and charge points)
 exports.getPendingSubmissions = async (req, res) => {

@@ -1,11 +1,6 @@
-const { PrismaClient } = require('@prisma/client');
 const bcrypt = require('bcryptjs');
-const prisma = new PrismaClient();
-
-// Helper Extraction Module: Pulls real client IP down behind Nginx proxies safely
-const getClientIp = (req) => {
-    return req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.ip;
-};
+const prisma = require('../config/prisma');
+const { getClientIp } = require('../core/http');
 
 // Get Current User Profile from Database
 exports.getProfile = async (req, res) => {

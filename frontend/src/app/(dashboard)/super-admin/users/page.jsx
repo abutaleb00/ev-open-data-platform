@@ -1,222 +1,385 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
-import api from '@/lib/axios';
-import BrandLoader from '@/components/BrandLoader';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
-    Users, Search, RefreshCw, Mail,
-    ShieldAlert, ShieldCheck, Shield, Building2, UserX
+    AlertTriangle, Building2, Check, Copy, Eye, KeyRound, Mail, RefreshCw,
+    Shield, ShieldAlert, ShieldCheck, Users
 } from 'lucide-react';
 
-export default function SuperAdminUsersPage() {
+import api from '@/lib/axios';
+import { useAuthStore } from '@/store/authStore';
+import { humanise } from '@/components/ui';
+import {
+    Badge, Button, Callout, Card, ConfirmDialog, DataTable, EmptyState, LoadingBlock,
+    Modal, PageHeader, SearchInput, Segmented, StatGrid, StatTile, TextField, Toolbar,
+    useToast, toastApiError
+} from '@/components/ui';
+
+const ROLE_TONES = { SUPER_ADMIN: 'brand', COMPANY_ADMIN: 'info', STAFF: 'neutral' };
+
+export default function PlatformUsersPage() {
+    const toast = useToast();
+    const { user: me } = useAuthStore();
+
+    const [resetFor, setResetFor] = useState(null);
+    const [customPassword, setCustomPassword] = useState('');
+    const [resetting, setResetting] = useState(false);
+    const [issued, setIssued] = useState(null);
+    const [copied, setCopied] = useState(false);
+
     const [users, setUsers] = useState([]);
-    const [filteredUsers, setFilteredUsers] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [searchQuery, setSearchQuery] = useState('');
-    const [togglingId, setTogglingId] = useState(null);
+    const [refreshing, setRefreshing] = useState(false);
+    const [search, setSearch] = useState('');
+    const [roleFilter, setRoleFilter] = useState('');
+    const [pendingToggle, setPendingToggle] = useState(null);
+    const [toggling, setToggling] = useState(false);
 
     const fetchUsers = useCallback(async () => {
-        setLoading(true);
         try {
             const response = await api.get('/admin/users');
-            if (response.data.success) {
-                setUsers(response.data.data);
-                setFilteredUsers(response.data.data);
-            }
+            if (response.data?.success) setUsers(response.data.data);
         } catch (error) {
-            console.error("Failed to sync platform users registry:", error);
+            toastApiError(toast, error, 'Could not load users.');
         } finally {
             setLoading(false);
+            setRefreshing(false);
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    useEffect(() => {
-        fetchUsers();
-    }, [fetchUsers]);
+    useEffect(() => { fetchUsers(); }, [fetchUsers]);
 
-    // Handle Local Search Filtering Matrix
-    useEffect(() => {
-        const query = searchQuery.toLowerCase().trim();
-        if (!query) {
-            setFilteredUsers(users);
-            return;
-        }
+    const rows = useMemo(() => {
+        const query = search.trim().toLowerCase();
+        return users.filter((u) => {
+            if (roleFilter && u.role !== roleFilter) return false;
+            if (!query) return true;
+            return [u.name, u.email, u.role, u.company?.name]
+                .filter(Boolean)
+                .some((value) => String(value).toLowerCase().includes(query));
+        });
+    }, [users, search, roleFilter]);
 
-        const filtered = users.filter(u =>
-            (u.name && u.name.toLowerCase().includes(query)) ||
-            (u.email && u.email.toLowerCase().includes(query)) ||
-            (u.role && u.role.toLowerCase().includes(query)) ||
-            (u.company?.name && u.company.name.toLowerCase().includes(query))
-        );
-        setFilteredUsers(filtered);
-    }, [searchQuery, users]);
+    const counts = useMemo(
+        () => ({
+            total: users.length,
+            active: users.filter((u) => (u.status || 'ACTIVE') === 'ACTIVE').length,
+            suspended: users.filter((u) => ['SUSPENDED', 'DISABLED'].includes(u.status)).length
+        }),
+        [users]
+    );
 
-    // Toggle Account Status Hook matching your atomic adminController
-    const toggleUserStatus = async (id, currentStatus) => {
-        setTogglingId(id);
-        const targetStatus = currentStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+    const resetPassword = async () => {
+        setResetting(true);
         try {
-            const response = await api.put(`/admin/users/${id}/status`, { status: targetStatus });
-            if (response.data.success) {
-                setUsers(prev => prev.map(u => u.id === id ? { ...u, status: targetStatus } : u));
-            }
+            const response = await api.put(`/admin/users/${resetFor.id}/password`, {
+                ...(customPassword.trim() && { newPassword: customPassword.trim() })
+            });
+            setIssued(response.data?.data || null);
+            setResetFor(null);
+            setCustomPassword('');
         } catch (error) {
-            alert(error.response?.data?.message || "Failed to update target privilege state.");
+            toastApiError(toast, error, 'Could not reset that password.');
         } finally {
-            setTogglingId(null);
+            setResetting(false);
         }
     };
 
+    const copyPassword = async () => {
+        try {
+            await navigator.clipboard.writeText(issued.password);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+        } catch (_) {
+            toast.error('Could not copy', 'Your browser blocked clipboard access.');
+        }
+    };
+
+    const confirmToggle = async () => {
+        const user = pendingToggle;
+        const target = ['SUSPENDED', 'DISABLED'].includes(user.status) ? 'ACTIVE' : 'SUSPENDED';
+
+        setToggling(true);
+        try {
+            const response = await api.put(`/admin/users/${user.id}/status`, { status: target });
+            if (response.data?.success) {
+                setUsers((current) => current.map((u) => (u.id === user.id ? { ...u, status: target } : u)));
+                toast.success(
+                    target === 'ACTIVE' ? 'Access restored' : 'Access revoked',
+                    `${user.name || user.email} ${target === 'ACTIVE' ? 'can sign in again.' : 'can no longer sign in.'}`
+                );
+            }
+            setPendingToggle(null);
+        } catch (error) {
+            toastApiError(toast, error, 'Could not change that account.');
+        } finally {
+            setToggling(false);
+        }
+    };
+
+    const columns = [
+        {
+            key: 'user',
+            header: 'Person',
+            render: (u) => (
+                <div className="flex items-center gap-3">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-ink-100 text-xs font-semibold uppercase text-ink-600">
+                        {(u.name || u.email || '?').charAt(0)}
+                    </span>
+                    <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-ink-900">{u.name || 'No name set'}</p>
+                        <p className="flex items-center gap-1.5 truncate text-xs text-ink-500">
+                            <Mail size={11} className="shrink-0" />
+                            {u.email}
+                        </p>
+                    </div>
+                </div>
+            )
+        },
+        {
+            key: 'company',
+            header: 'Operator',
+            hideBelow: 'md',
+            render: (u) =>
+                u.company?.name ? (
+                    <span className="flex items-center gap-1.5 truncate text-ink-600">
+                        <Building2 size={13} className="shrink-0 text-ink-400" />
+                        {u.company.name}
+                    </span>
+                ) : (
+                    <span className="text-xs text-ink-400">Not linked to an operator</span>
+                )
+        },
+        {
+            key: 'role',
+            header: 'Role',
+            render: (u) => (
+                <Badge tone={ROLE_TONES[u.role] || 'neutral'} icon={Shield}>
+                    {humanise(u.role)}
+                </Badge>
+            )
+        },
+        {
+            key: 'status',
+            header: 'Status',
+            render: (u) => {
+                const status = u.status || 'ACTIVE';
+                const suspended = ['SUSPENDED', 'DISABLED'].includes(status);
+                return (
+                    <div className="flex flex-col items-start gap-1">
+                        <Badge tone={suspended ? 'danger' : 'success'} dot>{humanise(status)}</Badge>
+                        {!u.isActivated && <Badge tone="warning">Email not verified</Badge>}
+                    </div>
+                );
+            }
+        },
+        {
+            key: 'actions',
+            header: '',
+            align: 'right',
+            width: '14rem',
+            render: (u) => {
+                const suspended = ['SUSPENDED', 'DISABLED'].includes(u.status);
+                const isSelf = me?.id === u.id;
+                const isProtected = u.role === 'SUPER_ADMIN';
+
+                return (
+                    <div className="flex items-center justify-end gap-1">
+                        <Link
+                            prefetch={false}
+                            href={`/super-admin/users/view?id=${u.id}`}
+                            className="btn btn-ghost btn-sm btn-icon"
+                            aria-label={`View ${u.name || u.email}`}
+                        >
+                            <Eye size={15} />
+                        </Link>
+
+                        {/* A Super Admin cannot reset their own password here -
+                            Account settings asks for the current one - nor another
+                            Super Admin's, matching the protection on status. */}
+                        {!isSelf && !isProtected && (
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                                icon={KeyRound}
+                                onClick={() => setResetFor(u)}
+                            >
+                                Reset password
+                            </Button>
+                        )}
+
+                        {isProtected || isSelf ? (
+                            <span className="text-xs text-ink-400">{isSelf ? 'You' : 'Protected'}</span>
+                        ) : (
+                            <Button
+                                variant="ghost"
+                                size="sm"
+                                icon={suspended ? ShieldCheck : ShieldAlert}
+                                className={suspended ? 'text-volt-600' : 'text-ink-400 hover:text-rose-600'}
+                                onClick={() => setPendingToggle(u)}
+                                aria-label={suspended ? 'Restore access' : 'Revoke access'}
+                            />
+                        )}
+                    </div>
+                );
+            }
+        }
+    ];
+
     return (
-        <div className="space-y-6 max-w-7xl mx-auto px-2">
+        <>
+            <PageHeader
+                title="Users"
+                description="Everyone who can sign in to the portal, and what each of them can do."
+                icon={Users}
+                breadcrumbs={[{ label: 'Platform admin' }, { label: 'Users' }]}
+                actions={
+                    <Button variant="secondary" icon={RefreshCw} loading={refreshing} onClick={() => { setRefreshing(true); fetchUsers(); }}>
+                        Refresh
+                    </Button>
+                }
+            />
 
-            {/* Header Matrix */}
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl border border-slate-100 shadow-sm">
-                <div className="flex items-center space-x-4">
-                    <div className="p-3 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100">
-                        <Users size={24} />
-                    </div>
-                    <div>
-                        <h2 className="text-2xl font-semibold text-slate-950 tracking-tight">Users</h2>
-                        <p className="text-sm text-slate-500 mt-1">People who can sign in, and the role each one has.</p>
-                    </div>
-                </div>
+            <div className="space-y-5">
+                <StatGrid columns={3}>
+                    <StatTile label="Total accounts" value={counts.total} icon={Users} tone="neutral" />
+                    <StatTile label="Active" value={counts.active} icon={ShieldCheck} tone="success" />
+                    <StatTile
+                        label="Suspended"
+                        value={counts.suspended}
+                        icon={ShieldAlert}
+                        tone={counts.suspended > 0 ? 'danger' : 'neutral'}
+                    />
+                </StatGrid>
 
-                <div className="flex w-full sm:w-auto gap-3">
-                    <div className="relative flex-1 sm:w-64">
-                        <Search size={16} className="absolute left-3 top-3 text-slate-400" />
-                        <input
-                            type="text"
-                            placeholder="Search accounts or roles..."
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                            className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white text-xs font-semibold focus:outline-hidden transition-all focus:ring-2 focus:ring-slate-900/10 text-slate-800 placeholder-slate-400"
+                <Card>
+                    <Toolbar>
+                        <SearchInput
+                            value={search}
+                            onChange={setSearch}
+                            placeholder="Search by name, email or operator"
+                            className="w-full lg:max-w-sm"
                         />
+                        <Segmented
+                            value={roleFilter}
+                            onChange={setRoleFilter}
+                            options={[
+                                { value: '', label: 'All roles' },
+                                { value: 'SUPER_ADMIN', label: 'Super admin' },
+                                { value: 'COMPANY_ADMIN', label: 'Company admin' },
+                                { value: 'STAFF', label: 'Staff' }
+                            ]}
+                        />
+                    </Toolbar>
+
+                    {loading ? (
+                        <LoadingBlock label="Loading users" />
+                    ) : (
+                        <DataTable
+                            columns={columns}
+                            rows={rows}
+                            empty={
+                                <EmptyState
+                                    icon={Users}
+                                    title="No matching accounts"
+                                    description="Try a different search or clear the role filter."
+                                />
+                            }
+                        />
+                    )}
+                </Card>
+            </div>
+
+            <Modal
+                open={Boolean(resetFor)}
+                onClose={() => { setResetFor(null); setCustomPassword(''); }}
+                size="md"
+                title={`Reset the password for ${resetFor?.name || resetFor?.email}?`}
+                description="Use this when someone is locked out — there is no self-service reset on this platform."
+                icon={KeyRound}
+                footer={
+                    <>
+                        <Button variant="secondary" onClick={() => { setResetFor(null); setCustomPassword(''); }} disabled={resetting}>
+                            Cancel
+                        </Button>
+                        <Button variant="primary" icon={KeyRound} loading={resetting} onClick={resetPassword}>
+                            {customPassword.trim() ? 'Set this password' : 'Generate a password'}
+                        </Button>
+                    </>
+                }
+            >
+                <div className="space-y-4">
+                    <Callout tone="warning" icon={AlertTriangle} title="They lose their old password immediately">
+                        Have a way to pass the new one on first. It is shown once and never stored anywhere you can
+                        read it back.
+                    </Callout>
+
+                    <TextField
+                        label="Set a specific password"
+                        hint="Leave empty and a strong 20-character one is generated instead, which is the safer default."
+                        placeholder="Leave empty to generate one"
+                        value={customPassword}
+                        onChange={setCustomPassword}
+                        autoComplete="new-password"
+                        error={
+                            customPassword.trim() && customPassword.trim().length < 8
+                                ? 'A password must be at least 8 characters.'
+                                : undefined
+                        }
+                    />
+                </div>
+            </Modal>
+
+            <Modal
+                open={Boolean(issued)}
+                onClose={() => setIssued(null)}
+                size="md"
+                title="Password reset"
+                description={`Give this to ${issued?.user?.email || 'them'} now — it is not shown again.`}
+                icon={KeyRound}
+                footer={<Button variant="primary" onClick={() => setIssued(null)}>Done</Button>}
+            >
+                <div className="space-y-4">
+                    <div className="flex items-center gap-2 rounded-xl border border-ink-200 bg-ink-50 p-3">
+                        <code className="min-w-0 flex-1 break-all font-mono text-sm text-ink-900">{issued?.password}</code>
+                        <Button variant="dark" size="sm" icon={copied ? Check : Copy} onClick={copyPassword}>
+                            {copied ? 'Copied' : 'Copy'}
+                        </Button>
                     </div>
-                    <button
-                        onClick={fetchUsers}
-                        className="p-2.5 bg-white border border-slate-200 text-slate-600 rounded-xl hover:bg-slate-50 transition-all cursor-pointer"
-                    >
-                        {loading ? <BrandLoader size="xs" /> : <RefreshCw size={16} />}
-                    </button>
+                    <Callout tone="neutral" icon={ShieldCheck} title="What was recorded">
+                        The audit log notes that you reset this password, for whom and when — never the password
+                        itself, which is stored only as a one-way hash.
+                    </Callout>
                 </div>
-            </div>
+            </Modal>
 
-            {/* Datatable Wrapper */}
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-                <div className="overflow-x-auto">
-                    <table className="min-w-full divide-y divide-slate-100">
-                        <thead className="bg-slate-50/70">
-                            <tr>
-                                <th className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">User Profile</th>
-                                <th className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Company / Node</th>
-                                <th className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">System Role</th>
-                                <th className="px-6 py-4 text-left text-[11px] font-black uppercase text-slate-500 tracking-wider">Status</th>
-                                <th className="px-6 py-4 text-right text-[11px] font-black uppercase text-slate-500 tracking-wider">Administrative Execution</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 bg-white">
-                            {loading ? (
-                                <tr>
-                                    <td colSpan="5" className="p-16 text-center text-xs font-bold text-slate-400">
-                                        <div className="flex flex-col items-center justify-center space-y-3">
-                                            <BrandLoader label="Synchronising global access parameters" />
-                                        </div>
-                                    </td>
-                                </tr>
-                            ) : filteredUsers.length === 0 ? (
-                                <tr>
-                                    <td colSpan="5" className="p-16 text-center text-slate-400 space-y-2">
-                                        <UserX className="mx-auto text-slate-300" size={32} />
-                                        <p className="text-xs font-bold text-slate-700">No matching user accounts identified</p>
-                                    </td>
-                                </tr>
-                            ) : (
-                                filteredUsers.map((u) => (
-                                    <tr key={u.id} className="hover:bg-slate-50/50 transition-colors">
-
-                                        {/* User Block */}
-                                        <td className="px-6 py-4 whitespace-nowrap">
-                                            <div className="flex items-center space-x-3">
-                                                <div className="h-9 w-9 rounded-full bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center font-bold text-xs uppercase shrink-0">
-                                                    {u.name ? u.name.charAt(0) : u.email.charAt(0)}
-                                                </div>
-                                                <div>
-                                                    <p className="text-sm font-extrabold text-slate-900">{u.name || 'Incomplete Profile'}</p>
-                                                    <p className="text-xs font-medium text-slate-400 flex items-center mt-0.5">
-                                                        <Mail size={11} className="mr-1 shrink-0" /> {u.email}
-                                                    </p>
-                                                </div>
-                                            </div>
-                                        </td>
-
-                                        {/* Company Relationship Option */}
-                                        <td className="px-6 py-4 whitespace-nowrap">
-                                            <div className="flex items-center text-xs font-bold text-slate-700">
-                                                <Building2 size={13} className="text-slate-400 mr-1.5 shrink-0" />
-                                                {u.company?.name || <span className="text-slate-400 font-normal italic">Standalone Account</span>}
-                                            </div>
-                                        </td>
-
-                                        {/* System Role Badge */}
-                                        <td className="px-6 py-4 whitespace-nowrap">
-                                            <div className="flex items-center text-xs font-bold text-slate-800">
-                                                <Shield size={13} className="text-indigo-400 mr-1.5 shrink-0" />
-                                                <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200/60 font-mono text-[10px]">
-                                                    {u.role}
-                                                </span>
-                                            </div>
-                                        </td>
-
-                                        {/* Status Context Badge */}
-                                        <td className="px-6 py-4 whitespace-nowrap">
-                                            <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-full border ${u.status === 'SUSPENDED' || u.status === 'DISABLED'
-                                                    ? 'bg-amber-50 text-amber-700 border-amber-200'
-                                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                                }`}>
-                                                {u.status || 'ACTIVE'}
-                                            </span>
-                                        </td>
-
-                                        {/* Action Gateway Row */}
-                                        <td className="px-6 py-4 whitespace-nowrap text-right">
-                                            <button
-                                                disabled={togglingId === u.id || u.role === 'SUPER_ADMIN'}
-                                                onClick={() => toggleUserStatus(u.id, u.status || 'ACTIVE')}
-                                                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all active:scale-95 disabled:opacity-50 min-w-[130px] inline-flex items-center justify-center ${u.status === 'SUSPENDED' || u.status === 'DISABLED'
-                                                        ? 'bg-slate-900 text-white border-slate-900 hover:bg-slate-800 cursor-pointer'
-                                                        : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 cursor-pointer'
-                                                    } ${u.role === 'SUPER_ADMIN' ? 'cursor-not-allowed opacity-40 hover:bg-transparent text-slate-400 border-slate-200' : ''}`}
-                                            >
-                                                {togglingId === u.id ? (
-                                                    <span className="flex items-center space-x-1">
-                                                        <BrandLoader size="xs" />
-                                                        <span>Syncing...</span>
-                                                    </span>
-                                                ) : u.role === 'SUPER_ADMIN' ? (
-                                                    "Root Restricted"
-                                                ) : u.status === 'SUSPENDED' || u.status === 'DISABLED' ? (
-                                                    <span className="flex items-center space-x-1">
-                                                        <ShieldCheck size={12} className="shrink-0" />
-                                                        <span>Unsuspend User</span>
-                                                    </span>
-                                                ) : (
-                                                    <span className="flex items-center space-x-1">
-                                                        <ShieldAlert size={12} className="shrink-0" />
-                                                        <span>Revoke Access</span>
-                                                    </span>
-                                                )}
-                                            </button>
-                                        </td>
-
-                                    </tr>
-                                ))
-                            )}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-
-        </div>
+            <ConfirmDialog
+                open={Boolean(pendingToggle)}
+                onClose={() => setPendingToggle(null)}
+                onConfirm={confirmToggle}
+                loading={toggling}
+                tone={['SUSPENDED', 'DISABLED'].includes(pendingToggle?.status) ? 'primary' : 'danger'}
+                title={['SUSPENDED', 'DISABLED'].includes(pendingToggle?.status) ? 'Restore access?' : 'Revoke access?'}
+                confirmLabel={['SUSPENDED', 'DISABLED'].includes(pendingToggle?.status) ? 'Restore access' : 'Revoke access'}
+                message={
+                    ['SUSPENDED', 'DISABLED'].includes(pendingToggle?.status) ? (
+                        <p>
+                            <span className="font-medium text-ink-900">{pendingToggle?.name || pendingToggle?.email}</span>{' '}
+                            will be able to sign in again immediately.
+                        </p>
+                    ) : (
+                        <>
+                            <p>
+                                <span className="font-medium text-ink-900">{pendingToggle?.name || pendingToggle?.email}</span>{' '}
+                                will be signed out and blocked from signing in.
+                            </p>
+                            <p className="mt-2">Their data is kept, and you can restore access at any time.</p>
+                        </>
+                    )
+                }
+            />
+        </>
     );
 }

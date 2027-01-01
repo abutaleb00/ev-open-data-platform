@@ -201,6 +201,15 @@ export function TableFooter({
     const to = Math.min(page * limit, totalRecords ?? page * limit);
     const go = (p) => onPageChange?.(Math.min(Math.max(1, p), totalPages));
 
+    // The select must never display a number other than the page size actually
+    // in effect. A caller limit outside the option list (the audit log's 20,
+    // say) left <select value={20}> with nothing to match, so the browser fell
+    // back to rendering the first option - the footer claimed 10 rows a page
+    // while the table held 20.
+    const options = pageSizeOptions.includes(limit)
+        ? pageSizeOptions
+        : [...pageSizeOptions, limit].sort((a, b) => a - b);
+
     return (
         <div
             className={[
@@ -219,7 +228,7 @@ export function TableFooter({
                     disabled={!onLimitChange}
                     className="h-8 cursor-pointer rounded-lg border border-ink-200 bg-white px-2 text-xs font-semibold text-ink-800 transition-colors hover:border-ink-300 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                    {pageSizeOptions.map((option) => (
+                    {options.map((option) => (
                         <option key={option} value={option}>{option}</option>
                     ))}
                 </select>

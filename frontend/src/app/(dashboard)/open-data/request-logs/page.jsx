@@ -14,7 +14,6 @@ import {
     useToast, toastApiError
 } from '@/components/ui';
 
-const PAGE_SIZE = 15;
 
 const formatIp = (ip) => {
     if (!ip) return '127.0.0.1';
@@ -231,7 +230,6 @@ export default function RequestLogsPage() {
                     <DataTable
                         columns={columns}
                         rows={filtered}
-                        pageSize={PAGE_SIZE}
                         onRowClick={(log) => setSelected(log)}
                         empty={
                             <EmptyState

@@ -9,7 +9,7 @@ import { formatDateTime, formatRelative } from '@/lib/ocpi';
 import { humanise } from '@/components/ui';
 import {
     Badge, Button, Card, DataTable, EmptyState, LoadingBlock, PageHeader,
-    Pagination, SearchInput, SelectField, Toolbar, useToast, toastApiError
+    SearchInput, SelectField, Toolbar, useToast, toastApiError
 } from '@/components/ui';
 
 const ACTIONS = ['CREATE', 'UPDATE', 'DELETE', 'LOGIN'];
@@ -22,7 +22,9 @@ const ENTITIES = [
 
 const ACTION_TONES = { CREATE: 'success', UPDATE: 'info', DELETE: 'danger', LOGIN: 'neutral' };
 
-const PAGE_SIZE = 20;
+// Must be one of DataTable's rows-per-page options, so the control starts on a
+// value the user can actually pick again after changing it.
+const DEFAULT_PAGE_SIZE = 25;
 
 export default function AuditLogPage() {
     const { user } = useAuthStore();
@@ -32,18 +34,19 @@ export default function AuditLogPage() {
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [page, setPage] = useState(1);
+    const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
     const [meta, setMeta] = useState({ total_records: 0, total_pages: 1 });
 
     const [search, setSearch] = useState('');
     const [action, setAction] = useState('');
     const [entity, setEntity] = useState('');
 
-    const fetchLogs = useCallback(async (targetPage = 1) => {
+    const fetchLogs = useCallback(async (targetPage = 1, limit = pageSize) => {
         try {
             const response = await api.get('/audit', {
                 params: {
                     page: targetPage,
-                    limit: PAGE_SIZE,
+                    limit,
                     ...(search.trim() && { search: search.trim() }),
                     ...(action && { action }),
                     ...(entity && { entity })
@@ -62,7 +65,7 @@ export default function AuditLogPage() {
             setRefreshing(false);
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [search, action, entity]);
+    }, [search, action, entity, pageSize]);
 
     // Filter changes reset to page one; the search box debounces so typing
     // doesn't fire a request per keystroke.
@@ -71,6 +74,13 @@ export default function AuditLogPage() {
         const timer = setTimeout(() => fetchLogs(1), 300);
         return () => clearTimeout(timer);
     }, [user, fetchLogs]);
+
+    // Changing rows-per-page re-queries from page one, so the footer's figures
+    // and the rows on screen always describe the same request.
+    const changePageSize = (next) => {
+        setPageSize(next);
+        fetchLogs(1, next);
+    };
 
     const columns = [
         {
@@ -176,9 +186,17 @@ export default function AuditLogPage() {
                         <DataTable
                             columns={columns}
                             rows={logs}
-                            /* This screen pages on the server and renders its own
-                               bar below; the built-in one would page the page. */
-                            pagination={false}
+                            /* Server-side paging: the rows on screen are already
+                               one page, so DataTable drives the footer from these
+                               figures rather than slicing again. */
+                            pagination={{
+                                page,
+                                totalPages: meta.total_pages,
+                                totalRecords: meta.total_records,
+                                limit: pageSize,
+                                onPageChange: (next) => fetchLogs(next),
+                                onLimitChange: changePageSize
+                            }}
                             empty={
                                 <EmptyState
                                     icon={ShieldAlert}
@@ -190,13 +208,6 @@ export default function AuditLogPage() {
                                     }
                                 />
                             }
-                        />
-                        <Pagination
-                            page={page}
-                            totalPages={meta.total_pages}
-                            totalRecords={meta.total_records}
-                            limit={PAGE_SIZE}
-                            onChange={(next) => fetchLogs(next)}
                         />
                     </>
                 )}

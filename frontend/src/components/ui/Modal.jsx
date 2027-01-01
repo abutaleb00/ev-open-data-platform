@@ -31,11 +31,20 @@ export function Modal({
 }) {
     const panelRef = useRef(null);
 
+    // Callers pass onClose as an inline arrow, so its identity changes on every
+    // parent render. Holding it in a ref keeps the effect below dependent on
+    // `open` alone. With onClose in the dependency array the effect re-ran on
+    // each keystroke and panelRef.focus() pulled the caret out of whatever
+    // field was being typed into - one character, then focus lost, in every
+    // modal on the platform.
+    const onCloseRef = useRef(onClose);
+    useEffect(() => { onCloseRef.current = onClose; });
+
     useEffect(() => {
         if (!open) return undefined;
 
         const onKeyDown = (event) => {
-            if (event.key === 'Escape') onClose?.();
+            if (event.key === 'Escape') onCloseRef.current?.();
         };
 
         const previousOverflow = document.body.style.overflow;
@@ -43,13 +52,14 @@ export function Modal({
         document.addEventListener('keydown', onKeyDown);
 
         // Move focus into the dialog so keyboard users aren't left behind it.
+        // Only as it opens - never again while it is open.
         panelRef.current?.focus();
 
         return () => {
             document.body.style.overflow = previousOverflow;
             document.removeEventListener('keydown', onKeyDown);
         };
-    }, [open, onClose]);
+    }, [open]);
 
     if (!open || typeof document === 'undefined') return null;
 

@@ -16,6 +16,7 @@ router.use((req, res, next) => {
 router.get('/users', adminController.getAllUsers);
 router.get('/users/:id', adminController.getUserById);
 router.put('/companies/:id/status', adminController.updateCompanyStatus);
+router.put('/users/:id', adminController.updateUser);
 router.put('/users/:id/status', adminController.updateUserStatus);
 router.put('/users/:id/password', adminController.resetUserPassword);
 

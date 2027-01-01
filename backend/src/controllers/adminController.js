@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const prisma = require('../config/prisma');
 const { refreshRateLimitCache } = require('../middlewares/requestTracker');
 const { getClientIp } = require('../core/http');
+const audit = require('../core/audit');
 
 // 1. Update Company Status (Activate / Suspend)
 exports.updateCompanyStatus = async (req, res) => {
@@ -76,6 +77,152 @@ exports.updateCompanyStatus = async (req, res) => {
 };
 
 // 2. Update User Account Control Status
+// Full user edit, Super-Admin only (the whole router is role-locked above).
+//
+// Deliberately narrow about two things, because both are ways to lock the
+// platform out of itself:
+//   - an admin may not change their OWN role or status, which is how you
+//     demote the last Super Admin or suspend the account you are using;
+//   - the last remaining active Super Admin cannot be demoted or suspended by
+//     anyone, or nobody can administer the platform afterwards.
+//
+// Everything that does change is written to the audit log as a field-level
+// before/after diff. Passwords are not touched here - that is resetUserPassword,
+// which deliberately keeps the generated value out of the audit trail.
+const EDITABLE_ROLES = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'STAFF'];
+const EDITABLE_STATUSES = ['ACTIVE', 'SUSPENDED', 'DISABLED'];
+
+exports.updateUser = async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10);
+        if (Number.isNaN(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+        }
+
+        const adminId = req.user.id;
+
+        const target = await prisma.user.findUnique({ where: { id } });
+        if (!target) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        const { name, email, phoneNumber, locationStr, role, status, isActivated, companyId } = req.body;
+        const isSelf = target.id === adminId;
+
+        if (role !== undefined && !EDITABLE_ROLES.includes(role)) {
+            return res.status(400).json({ success: false, message: 'Unknown role.' });
+        }
+        if (status !== undefined && !EDITABLE_STATUSES.includes(status)) {
+            return res.status(400).json({ success: false, message: 'Unknown status.' });
+        }
+
+        // Guard 1: no changing your own role or whether you are still allowed in.
+        if (isSelf && role !== undefined && role !== target.role) {
+            return res.status(400).json({
+                success: false,
+                message: 'You cannot change your own role. Ask another Super Admin to do it.'
+            });
+        }
+        if (isSelf && status !== undefined && status !== target.status) {
+            return res.status(400).json({
+                success: false,
+                message: 'You cannot change your own status. Ask another Super Admin to do it.'
+            });
+        }
+
+        // Guard 2: never leave the platform with no usable Super Admin.
+        const demoting = role !== undefined && role !== 'SUPER_ADMIN' && target.role === 'SUPER_ADMIN';
+        const disabling = (status !== undefined && status !== 'ACTIVE' && target.status === 'ACTIVE')
+            || (isActivated === false && target.isActivated === true);
+
+        if (target.role === 'SUPER_ADMIN' && (demoting || disabling)) {
+            const otherUsableAdmins = await prisma.user.count({
+                where: {
+                    id: { not: target.id },
+                    role: 'SUPER_ADMIN',
+                    status: 'ACTIVE',
+                    isActivated: true
+                }
+            });
+            if (otherUsableAdmins === 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'This is the last active Super Admin. Promote another account first, or nobody can administer the platform.'
+                });
+            }
+        }
+
+        // Email is unique platform-wide; report the clash rather than letting
+        // Prisma throw a P2002 the client can't interpret.
+        const nextEmail = typeof email === 'string' ? email.trim().toLowerCase() : undefined;
+        if (nextEmail && nextEmail !== target.email) {
+            const clash = await prisma.user.findUnique({ where: { email: nextEmail } });
+            if (clash) {
+                return res.status(409).json({ success: false, message: 'Another account already uses that email address.' });
+            }
+        }
+
+        const data = {};
+        if (name !== undefined) data.name = String(name).trim() || null;
+        if (nextEmail !== undefined) data.email = nextEmail;
+        if (phoneNumber !== undefined) data.phoneNumber = String(phoneNumber).trim() || null;
+        if (locationStr !== undefined) data.locationStr = String(locationStr).trim() || null;
+        if (role !== undefined) data.role = role;
+        if (status !== undefined) data.status = status;
+        if (isActivated !== undefined) data.isActivated = Boolean(isActivated);
+        if (companyId !== undefined) {
+            data.companyId = companyId === null || companyId === '' ? null : parseInt(companyId, 10);
+            if (data.companyId !== null && Number.isNaN(data.companyId)) {
+                return res.status(400).json({ success: false, message: 'Invalid company.' });
+            }
+            if (data.companyId !== null) {
+                const company = await prisma.company.findUnique({ where: { id: data.companyId } });
+                if (!company) {
+                    return res.status(400).json({ success: false, message: 'That operator does not exist.' });
+                }
+            }
+        }
+
+        // Only report what genuinely changed, so the audit trail isn't padded
+        // with fields the form happened to resubmit unchanged.
+        const changes = Object.entries(data)
+            .filter(([field, value]) => target[field] !== value)
+            .map(([field, value]) => `${field}: ${JSON.stringify(target[field])} -> ${JSON.stringify(value)}`);
+
+        if (changes.length === 0) {
+            return res.json({ success: true, message: 'Nothing to change.', data: null });
+        }
+
+        const updated = await prisma.user.update({
+            where: { id },
+            data,
+            select: {
+                id: true, email: true, name: true, phoneNumber: true, locationStr: true,
+                role: true, status: true, isActivated: true, companyId: true
+            }
+        });
+
+        // Through the shared writer: an audit failure must never fail the
+        // update it is recording (src/core/audit.js swallows its own errors).
+        await audit.record(req, {
+            action: 'UPDATE',
+            entity: 'USER',
+            entityId: updated.id,
+            details: `Super Admin updated "${target.email}" - ${changes.join('; ')}.`
+        });
+
+        return res.json({
+            success: true,
+            message: 'User updated.',
+            data: updated,
+            changed: changes.length
+        });
+    } catch (error) {
+        console.error('Administrative user update failed:', error);
+        return res.status(500).json({ success: false, message: 'Failed to update that user.' });
+    }
+};
+
 exports.updateUserStatus = async (req, res) => {
     try {
         const { id } = req.params;

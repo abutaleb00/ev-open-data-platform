@@ -5,8 +5,8 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import {
     AlertTriangle, ArrowLeft, Building2, Check, CheckCircle2, Clock, Copy, Database,
-    Globe, KeyRound, Mail, MapPin, Phone, RefreshCw, Shield, ShieldAlert,
-    ShieldCheck, User, XCircle
+    Globe, KeyRound, Mail, MapPin, PencilLine, Phone, RefreshCw, Save, Shield,
+    ShieldAlert, ShieldCheck, User, XCircle
 } from 'lucide-react';
 
 import api from '@/lib/axios';
@@ -14,8 +14,8 @@ import { useAuthStore } from '@/store/authStore';
 import { formatDateTime, formatRelative } from '@/lib/ocpi';
 import {
     Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmDialog, EmptyState,
-    humanise, LoadingBlock, Modal, PageHeader, Panel, SplitLayout, StatGrid,
-    StatTile, TextField, useToast, toastApiError
+    humanise, LoadingBlock, Modal, PageHeader, Panel, SelectField, SplitLayout,
+    StatGrid, StatTile, TextField, ToggleField, useToast, toastApiError
 } from '@/components/ui';
 
 const ROLE_TONES = { SUPER_ADMIN: 'brand', COMPANY_ADMIN: 'info', STAFF: 'neutral' };
@@ -41,6 +41,11 @@ function UserView() {
 
     const [pendingStatus, setPendingStatus] = useState(null);
     const [savingStatus, setSavingStatus] = useState(false);
+
+    const [editOpen, setEditOpen] = useState(false);
+    const [form, setForm] = useState(null);
+    const [saving, setSaving] = useState(false);
+    const [companies, setCompanies] = useState([]);
 
     const load = useCallback(async () => {
         if (!id) { setLoading(false); setNotFound(true); return; }
@@ -72,6 +77,52 @@ function UserView() {
             toastApiError(toast, error, 'Could not reset that password.');
         } finally {
             setResetting(false);
+        }
+    };
+
+    const openEditor = () => {
+        setForm({
+            name: person.name || '',
+            email: person.email || '',
+            phoneNumber: person.phoneNumber || '',
+            locationStr: person.locationStr || '',
+            role: person.role,
+            status: person.status,
+            isActivated: Boolean(person.isActivated),
+            companyId: person.companyId ? String(person.companyId) : ''
+        });
+        setEditOpen(true);
+
+        // Only needed once the editor is opened, so it isn't fetched on every
+        // visit to a user page that is only being read.
+        if (companies.length === 0) {
+            api.get('/companies')
+                .then((res) => { if (res.data?.success) setCompanies(res.data.data); })
+                .catch(() => setCompanies([]));
+        }
+    };
+
+    const saveUser = async (event) => {
+        event.preventDefault();
+        setSaving(true);
+        try {
+            const response = await api.put(`/admin/users/${id}`, {
+                ...form,
+                companyId: form.companyId === '' ? null : form.companyId
+            });
+            if (response.data?.changed) {
+                toast.success('User updated', `${response.data.changed} field${response.data.changed === 1 ? '' : 's'} changed.`);
+            } else {
+                toast.info('No changes', 'Nothing on the form differed from the stored record.');
+            }
+            setEditOpen(false);
+            load();
+        } catch (error) {
+            // The backend refuses self-demotion and last-admin lockout with a
+            // plain-language 400; surface that rather than a generic failure.
+            toastApiError(toast, error, 'Could not update that user.');
+        } finally {
+            setSaving(false);
         }
     };
 
@@ -157,10 +208,16 @@ function UserView() {
                             Reload
                         </Button>
                         {canReset && (
-                            <Button variant="primary" icon={KeyRound} onClick={() => setResetOpen(true)}>
+                            <Button variant="secondary" icon={KeyRound} onClick={() => setResetOpen(true)}>
                                 Reset password
                             </Button>
                         )}
+                        {/* Available for every account, including Super Admins and
+                            yourself - the backend refuses only the two changes that
+                            would lock the platform out of itself. */}
+                        <Button variant="primary" icon={PencilLine} onClick={openEditor}>
+                            Edit user
+                        </Button>
                     </>
                 }
             />
@@ -382,6 +439,131 @@ function UserView() {
                         their own from Account settings.
                     </Callout>
                 </div>
+            </Modal>
+
+            <Modal
+                open={editOpen}
+                onClose={() => setEditOpen(false)}
+                size="lg"
+                title="Edit user"
+                description="Everything here is written to the audit log as a before-and-after diff."
+                icon={PencilLine}
+                footer={
+                    <>
+                        <Button variant="secondary" onClick={() => setEditOpen(false)} disabled={saving}>
+                            Cancel
+                        </Button>
+                        <Button variant="primary" icon={Save} loading={saving} onClick={saveUser}>
+                            Save changes
+                        </Button>
+                    </>
+                }
+            >
+                {form && (
+                    <form onSubmit={saveUser} className="space-y-6">
+                        <section className="space-y-4">
+                            <h3 className="section-title"><User size={14} /> Their details</h3>
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                <TextField
+                                    label="Full name"
+                                    value={form.name}
+                                    onChange={(v) => setForm({ ...form, name: v })}
+                                    placeholder="Jane Okonjo"
+                                    inputClassName="h-11"
+                                />
+                                <TextField
+                                    label="Email address"
+                                    type="email"
+                                    required
+                                    hint="This is what they sign in with. Must be unique."
+                                    value={form.email}
+                                    onChange={(v) => setForm({ ...form, email: v })}
+                                    inputClassName="h-11"
+                                />
+                                <TextField
+                                    label="Phone number"
+                                    type="tel"
+                                    value={form.phoneNumber}
+                                    onChange={(v) => setForm({ ...form, phoneNumber: v })}
+                                    placeholder="+44 7700 900000"
+                                    inputClassName="h-11"
+                                />
+                                <TextField
+                                    label="Where they're based"
+                                    value={form.locationStr}
+                                    onChange={(v) => setForm({ ...form, locationStr: v })}
+                                    placeholder="Manchester, UK"
+                                    inputClassName="h-11"
+                                />
+                            </div>
+                        </section>
+
+                        <hr className="divider" />
+
+                        <section className="space-y-4">
+                            <h3 className="section-title"><Shield size={14} /> Access</h3>
+
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                <SelectField
+                                    label="Role"
+                                    hint={isSelf ? 'You cannot change your own role.' : 'What they can reach in the portal.'}
+                                    locked={isSelf}
+                                    lockReason="Ask another Super Admin to change your role."
+                                    value={form.role}
+                                    onChange={(v) => setForm({ ...form, role: v })}
+                                    options={[
+                                        { value: 'SUPER_ADMIN', label: 'Super Admin' },
+                                        { value: 'COMPANY_ADMIN', label: 'Company Admin' },
+                                        { value: 'STAFF', label: 'Staff' }
+                                    ]}
+                                />
+                                <SelectField
+                                    label="Status"
+                                    hint={isSelf ? 'You cannot change your own status.' : 'Suspended and disabled accounts cannot sign in.'}
+                                    locked={isSelf}
+                                    lockReason="Ask another Super Admin to change your status."
+                                    value={form.status}
+                                    onChange={(v) => setForm({ ...form, status: v })}
+                                    options={[
+                                        { value: 'ACTIVE', label: 'Active' },
+                                        { value: 'SUSPENDED', label: 'Suspended' },
+                                        { value: 'DISABLED', label: 'Disabled' }
+                                    ]}
+                                />
+                                <SelectField
+                                    className="sm:col-span-2"
+                                    label="Operator"
+                                    hint="Which company's data they can see. Super Admins see every operator, so this can be left unassigned."
+                                    value={form.companyId}
+                                    onChange={(v) => setForm({ ...form, companyId: v || '' })}
+                                    options={companies.map((c) => ({ value: String(c.id), label: c.name }))}
+                                    placeholder="No operator"
+                                />
+                            </div>
+
+                            <ToggleField
+                                label="Email verified"
+                                hint="An unverified account is refused at sign-in. Turn this on to let them in without the confirmation email."
+                                checked={form.isActivated}
+                                onChange={(v) => setForm({ ...form, isActivated: v })}
+                            />
+                        </section>
+
+                        {isSelf && (
+                            <Callout tone="neutral" icon={Shield} title="This is your own account">
+                                Your name and contact details are yours to change. Role and status are locked so you
+                                cannot remove your own access by accident.
+                            </Callout>
+                        )}
+
+                        {!isSelf && person.role === 'SUPER_ADMIN' && (
+                            <Callout tone="warning" icon={ShieldAlert} title="This is a Super Admin account">
+                                Demoting or suspending it is refused if it is the last active Super Admin — otherwise
+                                nobody could administer the platform.
+                            </Callout>
+                        )}
+                    </form>
+                )}
             </Modal>
 
             <ConfirmDialog

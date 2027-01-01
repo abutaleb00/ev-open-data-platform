@@ -52,6 +52,10 @@ function fileToAvatarDataUrl(file) {
     });
 }
 
+// Indexed by how many PASSWORD_RULES are satisfied, so the label and the bar
+// always describe the same thing.
+const STRENGTH_LABELS = ['Too short', 'Weak', 'Good', 'Strong'];
+
 const PASSWORD_RULES = [
     { id: 'length', label: 'At least 8 characters', test: (v) => v.length >= 8 },
     { id: 'case', label: 'Mixes upper and lower case', test: (v) => /[a-z]/.test(v) && /[A-Z]/.test(v) },
@@ -184,6 +188,7 @@ export default function AccountSettingsPage() {
 
     const passwordsMatch =
         passwords.confirmPassword.length > 0 && passwords.newPassword === passwords.confirmPassword;
+    const metRules = PASSWORD_RULES.filter((rule) => rule.test(passwords.newPassword)).length;
 
     return (
         <>
@@ -405,23 +410,38 @@ export default function AccountSettingsPage() {
                         ) : (
                             <form onSubmit={changePassword} className="space-y-6">
                                 <section className="space-y-4">
-                                    <h3 className="section-title"><Lock size={14} /> Change your password</h3>
+                                    <header>
+                                        <h3 className="section-title"><Lock size={14} /> Change your password</h3>
+                                        <p className="mt-1 text-sm leading-relaxed text-ink-500">
+                                            Confirm the password you use today, then choose a new one. You stay
+                                            signed in on this device.
+                                        </p>
+                                    </header>
 
-                                    <div className="max-w-md">
-                                        <PasswordField
-                                            label="Current password"
-                                            value={passwords.currentPassword}
-                                            onChange={(v) => setPasswords({ ...passwords, currentPassword: v })}
-                                            visible={visible.current}
-                                            onToggle={() => setVisible((s) => ({ ...s, current: !s.current }))}
-                                            autoComplete="current-password"
-                                            required
-                                        />
+                                    {/* Step one, on its own and full width: you cannot set a
+                                        new password without proving the current one, so asking
+                                        for it alongside the new pair invites filling them in
+                                        the wrong order. */}
+                                    <div className="rounded-xl border border-ink-200 bg-ink-50 p-4">
+                                        <div className="max-w-md">
+                                            <PasswordField
+                                                label="Current password"
+                                                placeholder="The password you use today"
+                                                hint="We ask for this so nobody can change your password at an unlocked screen."
+                                                value={passwords.currentPassword}
+                                                onChange={(v) => setPasswords({ ...passwords, currentPassword: v })}
+                                                visible={visible.current}
+                                                onToggle={() => setVisible((s) => ({ ...s, current: !s.current }))}
+                                                autoComplete="current-password"
+                                                required
+                                            />
+                                        </div>
                                     </div>
 
-                                    <div className="grid gap-4 sm:grid-cols-2">
+                                    <div className="grid gap-4 rounded-xl border border-ink-200 p-4 sm:grid-cols-2">
                                         <PasswordField
                                             label="New password"
+                                            placeholder="At least 8 characters"
                                             value={passwords.newPassword}
                                             onChange={(v) => setPasswords({ ...passwords, newPassword: v })}
                                             visible={visible.next}
@@ -431,6 +451,7 @@ export default function AccountSettingsPage() {
                                         />
                                         <PasswordField
                                             label="Confirm new password"
+                                            placeholder="Type it again"
                                             value={passwords.confirmPassword}
                                             onChange={(v) => setPasswords({ ...passwords, confirmPassword: v })}
                                             visible={visible.confirm}
@@ -441,8 +462,37 @@ export default function AccountSettingsPage() {
                                                     ? 'These do not match.'
                                                     : undefined
                                             }
+                                            hint={passwordsMatch ? 'Both entries match.' : undefined}
                                             required
                                         />
+
+                                        {/* Strength reads off the same rules as the checklist
+                                            below, so the bar and the ticks can never disagree.
+                                            Inside the field group because it describes the new
+                                            password specifically. */}
+                                        {passwords.newPassword && (
+                                            <div className="sm:col-span-2">
+                                                <div className="flex items-center justify-between gap-3">
+                                                    <div className="flex h-1.5 flex-1 gap-1" aria-hidden="true">
+                                                        {PASSWORD_RULES.map((rule, i) => (
+                                                            <span
+                                                                key={rule.id}
+                                                                className={[
+                                                                    'h-full flex-1 rounded-full transition-colors',
+                                                                    i < metRules
+                                                                        ? metRules === PASSWORD_RULES.length ? 'bg-volt-500'
+                                                                            : metRules === 2 ? 'bg-brand-400' : 'bg-orange-400'
+                                                                        : 'bg-ink-200'
+                                                                ].join(' ')}
+                                                            />
+                                                        ))}
+                                                    </div>
+                                                    <span className="shrink-0 text-xs font-semibold text-ink-600">
+                                                        {STRENGTH_LABELS[metRules]}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        )}
                                     </div>
 
                                     {/* A live checklist beats a rejection after submit. The

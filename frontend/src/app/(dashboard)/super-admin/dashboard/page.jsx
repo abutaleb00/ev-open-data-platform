@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
-    Activity, AlertTriangle, Building2, CheckCircle2, Clock, Key, LayoutDashboard,
-    MapPin, PoundSterling, RefreshCw, ShieldCheck, Users, Zap
+    Activity, AlertTriangle, ArrowRight, Building2, CheckCircle2, Clock, Key,
+    LayoutDashboard, MapPin, PoundSterling, RefreshCw, ShieldCheck, Users, Zap
 } from 'lucide-react';
 
 import api from '@/lib/axios';
@@ -278,26 +278,54 @@ export default function PlatformDashboardPage() {
                 </div>
 
                 {role === 'SUPER_ADMIN' && systemStats && (
-                    <Card className="border-ink-800 bg-ink-950">
-                        <div className="card-pad">
-                            <p className="mb-4 flex items-center gap-2 text-sm font-medium text-ink-300">
-                                <Building2 size={15} className="text-brand-500" />
-                                Platform
-                            </p>
-                            <div className="grid grid-cols-2 gap-5 lg:grid-cols-4">
-                                <PlatformStat label="Operators" value={systemStats.totalCompanies} icon={Building2} />
-                                <PlatformStat label="Users" value={systemStats.totalUsers} icon={Users} />
+                    // The one dark surface on the page, so the platform-wide
+                    // figures read as a different scope from the operator data
+                    // above them. Same brand wash and blueprint grid as the
+                    // landing hero, so it belongs to the same product.
+                    <Card className="relative overflow-hidden border-ink-800 bg-ink-950">
+                        <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_70%_at_95%_0%,rgba(245,165,36,0.18),transparent),radial-gradient(ellipse_50%_60%_at_0%_100%,rgba(115,203,68,0.12),transparent)]"
+                        />
+                        <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.025)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.025)_1px,transparent_1px)] bg-[size:40px_40px]"
+                        />
+
+                        <div className="relative card-pad">
+                            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+                                <div className="flex items-center gap-3">
+                                    <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-500 text-ink-950 shadow-sm shadow-brand-500/30">
+                                        <Building2 size={17} />
+                                    </span>
+                                    <span>
+                                        <span className="block text-sm font-bold text-white">Across the platform</span>
+                                        <span className="block text-xs text-ink-400">Every operator, not just one</span>
+                                    </span>
+                                </div>
+
+                                <Link prefetch={false} href="/super-admin/companies" className="btn btn-sm border border-white/15 bg-white/5 text-ink-200 hover:bg-white/10">
+                                    Manage operators
+                                    <ArrowRight size={14} />
+                                </Link>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                                <PlatformStat label="Operators" value={systemStats.totalCompanies} icon={Building2} href="/super-admin/companies" />
+                                <PlatformStat label="Users" value={systemStats.totalUsers} icon={Users} href="/super-admin/users" />
                                 <PlatformStat
                                     label="Awaiting activation"
                                     value={systemStats.pendingUsersCount}
                                     icon={Clock}
-                                    highlight={systemStats.pendingUsersCount > 0 ? 'text-brand-400' : undefined}
+                                    tone={systemStats.pendingUsersCount > 0 ? 'brand' : undefined}
+                                    href="/super-admin/approvals"
                                 />
                                 <PlatformStat
                                     label="Active API keys"
                                     value={systemStats.activeApiKeysCount}
                                     icon={Key}
-                                    highlight="text-volt-400"
+                                    tone="volt"
+                                    href="/open-data/keys"
                                 />
                             </div>
                         </div>
@@ -326,14 +354,32 @@ function ConnectorRow({ label, value, tone, icon: Icon }) {
     );
 }
 
-function PlatformStat({ label, value, icon: Icon, highlight }) {
-    return (
-        <div>
-            <p className="text-xs text-ink-500">{label}</p>
-            <p className={`mt-1 flex items-center gap-2 text-lg font-semibold tabular-nums ${highlight || 'text-white'}`}>
-                <Icon size={14} className="text-ink-600" />
-                {value}
-            </p>
-        </div>
+const PLATFORM_TONES = {
+    brand: { icon: 'bg-brand-500/15 text-brand-300 ring-brand-500/25', value: 'text-brand-300' },
+    volt: { icon: 'bg-volt-400/15 text-volt-300 ring-volt-400/25', value: 'text-volt-300' },
+    default: { icon: 'bg-white/5 text-ink-300 ring-white/10', value: 'text-white' }
+};
+
+function PlatformStat({ label, value, icon: Icon, tone, href }) {
+    const t = PLATFORM_TONES[tone] || PLATFORM_TONES.default;
+
+    const body = (
+        <>
+            <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ring-1 transition-transform group-hover:scale-105 ${t.icon}`}>
+                <Icon size={16} />
+            </span>
+            <span className="min-w-0">
+                <span className={`block text-2xl font-bold leading-none tabular-nums ${t.value}`}>{value}</span>
+                <span className="mt-1 block truncate text-xs text-ink-400">{label}</span>
+            </span>
+        </>
     );
+
+    const className = 'group flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.04] p-3.5 transition-colors hover:border-white/20 hover:bg-white/[0.08]';
+
+    // Each figure is a question someone then wants to act on, so it links to
+    // the screen that answers it.
+    return href
+        ? <Link prefetch={false} href={href} className={className}>{body}</Link>
+        : <div className={className}>{body}</div>;
 }

@@ -20,6 +20,34 @@ import {
 
 const ROLE_TONES = { SUPER_ADMIN: 'brand', COMPANY_ADMIN: 'info', STAFF: 'neutral' };
 const ACTION_TONES = { CREATE: 'success', UPDATE: 'info', DELETE: 'danger', LOGIN: 'neutral' };
+// Dot and card wash per action, so a run of deletes is visible before a word
+// of it is read. Kept to the four actions the audit log actually records.
+const ACTION_DOTS = {
+    CREATE: 'bg-volt-500',
+    UPDATE: 'bg-blue-500',
+    DELETE: 'bg-rose-500',
+    LOGIN: 'bg-brand-500'
+};
+
+const ACTION_CARDS = {
+    CREATE: 'border-volt-200 bg-volt-50/60',
+    UPDATE: 'border-blue-200 bg-blue-50/50',
+    DELETE: 'border-rose-200 bg-rose-50/60',
+    LOGIN: 'border-brand-200 bg-brand-50/50'
+};
+
+/** "Today" / "Yesterday" / a date, so a run of changes reads as one event. */
+const dayLabel = (value) => {
+    const then = new Date(value);
+    if (Number.isNaN(then.getTime())) return 'Unknown date';
+
+    const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const days = Math.round((startOfDay(new Date()) - startOfDay(then)) / 86400000);
+
+    if (days === 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    return then.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+};
 
 function UserView() {
     const router = useRouter();
@@ -170,6 +198,18 @@ function UserView() {
             />
         );
     }
+
+    // Insertion order is preserved by Map, and the API already returns the
+    // activity newest-first, so the groups come out in the right order too.
+    const activityByDay = (() => {
+        const groups = new Map();
+        (person.recentActivity || []).forEach((entry) => {
+            const label = dayLabel(entry.timestamp);
+            if (!groups.has(label)) groups.set(label, []);
+            groups.get(label).push(entry);
+        });
+        return [...groups.entries()];
+    })();
 
     const isSelf = me?.id === person.id;
     const isProtected = person.role === 'SUPER_ADMIN';
@@ -346,26 +386,87 @@ function UserView() {
                         {person.recentActivity.length === 0 ? (
                             <EmptyState icon={Database} title="Nothing recorded yet" description="Their actions will appear here." />
                         ) : (
-                            <ul className="space-y-2">
-                                {person.recentActivity.map((entry) => (
-                                    <li key={entry.id} className="rounded-xl border border-ink-200 bg-ink-50/60 px-3.5 py-3">
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            <Badge tone={ACTION_TONES[entry.action] || 'neutral'}>{humanise(entry.action)}</Badge>
-                                            <span className="text-xs text-ink-600">{humanise(entry.entity)}</span>
-                                            {entry.entityId ? <code className="kbd-mono">#{entry.entityId}</code> : null}
-                                            <span className="ml-auto text-xs text-ink-400">{formatRelative(entry.timestamp)}</span>
-                                        </div>
-                                        <p className="mt-1.5 text-sm leading-relaxed text-ink-700">{entry.details}</p>
-                                        {entry.ipAddress && (
-                                            <p className="mt-0.5 font-mono text-xs text-ink-400">{entry.ipAddress}</p>
-                                        )}
-                                    </li>
+                            // Grouped by day and drawn as a rail: a flat list of fifteen
+                            // identical cards made it hard to see when a burst of activity
+                            // happened, which is usually the question being asked here.
+                            <div className="space-y-5">
+                                {activityByDay.map(([day, entries]) => (
+                                    <section key={day}>
+                                        <h4 className="mb-2 flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.12em] text-ink-400">
+                                            <Clock size={11} />
+                                            {day}
+                                            <span className="font-semibold normal-case tracking-normal text-ink-400">
+                                                · {entries.length} {entries.length === 1 ? 'change' : 'changes'}
+                                            </span>
+                                        </h4>
+
+                                        {/* The rail sits at left-[7px] and each dot is 14px
+                                            wide pulled back by its own half-width, so the
+                                            line runs exactly through the middle of every
+                                            dot instead of near it. */}
+                                        <ul className="relative space-y-4 pl-8">
+                                            <span
+                                                aria-hidden="true"
+                                                className="absolute bottom-2 left-[7px] top-2 w-px bg-ink-200"
+                                            />
+
+                                            {entries.map((entry) => (
+                                                <li key={entry.id} className="relative">
+                                                    <span
+                                                        aria-hidden="true"
+                                                        className={[
+                                                            'absolute left-0 top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full ring-4 ring-white',
+                                                            ACTION_DOTS[entry.action] || 'bg-ink-300'
+                                                        ].join(' ')}
+                                                    />
+
+                                                    <div
+                                                        className={[
+                                                            'rounded-xl border px-3.5 py-2.5',
+                                                            ACTION_CARDS[entry.action] || ACTION_CARDS.LOGIN
+                                                        ].join(' ')}
+                                                    >
+                                                        <div className="flex flex-wrap items-center gap-2">
+                                                            <Badge tone={ACTION_TONES[entry.action] || 'neutral'}>
+                                                                {humanise(entry.action)}
+                                                            </Badge>
+                                                            <span className="text-xs font-semibold text-ink-700">
+                                                                {humanise(entry.entity)}
+                                                            </span>
+                                                            {entry.entityId ? <code className="kbd-mono">#{entry.entityId}</code> : null}
+                                                            <span
+                                                                className="ml-auto shrink-0 text-xs text-ink-500"
+                                                                title={formatDateTime(entry.timestamp)}
+                                                            >
+                                                                {formatRelative(entry.timestamp)}
+                                                            </span>
+                                                        </div>
+
+                                                        <p className="mt-1.5 text-sm leading-relaxed text-ink-700">{entry.details}</p>
+
+                                                        {entry.ipAddress && (
+                                                            <p className="mt-1.5 inline-flex items-center gap-1 font-mono text-[11px] text-ink-500">
+                                                                <Globe size={10} />
+                                                                {entry.ipAddress}
+                                                            </p>
+                                                        )}
+                                                    </div>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </section>
                                 ))}
-                            </ul>
+                            </div>
                         )}
-                        <Link prefetch={false} href="/audit" className="mt-4 inline-block link text-xs">
-                            Open the full audit log
-                        </Link>
+
+                        <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ink-200 pt-4">
+                            <p className="text-xs text-ink-500">
+                                Showing the {person.recentActivity.length} most recent of {person.totalActions}.
+                            </p>
+                            <Link prefetch={false} href="/audit" className="link text-xs">
+                                Open the full audit log
+                            </Link>
+                        </div>
                     </CardBody>
                 </Card>
             </SplitLayout>
